@@ -204,6 +204,7 @@ def render_startup_message(stats: _StartupStats, *, timestamp: str, texts: Texts
     lines = [
         f'🚀 <b>TDL Cloud Bot</b> · <code>v{html.escape(stats.version)}</code>',
         texts.t('STARTUP_NOTICE_003', '<i>Запущен и готов к работе</i>'),
+    ]
     for title, rows in _sections(stats, texts=texts):
         lines.append('')
         lines.append(f'<b>{title}</b>')

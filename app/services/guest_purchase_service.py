@@ -690,7 +690,7 @@ async def fulfill_purchase(
             or (purchase.user_id == user.id and purchase.recipient_warning != EXISTING_ACCOUNT_WARNING)
         )
         # An unauthenticated purchase must not overwrite an existing account's preference.
-        if is_new_account and purchase.receipt_email:
+        if created and purchase.receipt_email:
             user.receipt_email = purchase.receipt_email
         if account_from_this_purchase:
             purchase.user_id = user.id

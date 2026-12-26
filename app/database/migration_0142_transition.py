@@ -1,7 +1,7 @@
 """One-time transition for the fork's already-deployed numeric revision 0142.
 
-This bridge is only unambiguous before an upstream revision named 0142 exists.
-Deploy it to all installations before merging such an upstream revision.
+Upstream 0142 creates payhot_payments. Only transition the verified fork
+schema when that table is absent, so Alembic still runs the PayHot DDL.
 """
 from __future__ import annotations
 
@@ -20,9 +20,6 @@ RENEWAL_COLUMNS = {
 
 def transition_legacy_revision(connection: Connection, numeric_revision_exists: bool) -> bool:
     """Convert only a proven local 0142; the caller owns the transaction."""
-    if numeric_revision_exists:
-        # A future upstream 0142 is a distinct revision; never rewrite it.
-        return False
     inspector = inspect(connection)
     if not inspector.has_table('alembic_version'):
         return False
@@ -30,6 +27,8 @@ def transition_legacy_revision(connection: Connection, numeric_revision_exists: 
         connection.execute(text('LOCK TABLE alembic_version IN EXCLUSIVE MODE'))
     versions = connection.execute(text('SELECT version_num FROM alembic_version')).scalars().all()
     if LEGACY_REVISION not in versions:
+        return False
+    if numeric_revision_exists and inspector.has_table('payhot_payments'):
         return False
     if versions != [LEGACY_REVISION]:
         raise RuntimeError('Cannot safely transition legacy 0142 with multiple Alembic revisions')

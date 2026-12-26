@@ -41,8 +41,15 @@ def test_incomplete_legacy_schema_does_not_change_revision(engine):
         assert conn.exec_driver_sql('SELECT version_num FROM alembic_version').scalar_one() == '0142'
 
 
-def test_future_upstream_0142_is_not_rewritten(engine):
+def test_legacy_0142_still_runs_payhot_after_upstream_merge(engine):
     with engine.begin() as conn:
+        assert transition_legacy_revision(conn, True)
+        assert conn.exec_driver_sql('SELECT version_num FROM alembic_version').scalar_one() == 'tdl_renewal_01'
+
+
+def test_upstream_0142_is_not_rewritten(engine):
+    with engine.begin() as conn:
+        conn.exec_driver_sql('CREATE TABLE payhot_payments (id INTEGER PRIMARY KEY)')
         assert not transition_legacy_revision(conn, True)
         assert conn.exec_driver_sql('SELECT version_num FROM alembic_version').scalar_one() == '0142'
 

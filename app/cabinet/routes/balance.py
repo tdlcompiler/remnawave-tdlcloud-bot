@@ -401,9 +401,6 @@ async def create_topup(
             description = settings.get_balance_payment_description(
                 request.amount_kopeks, telegram_user_id=user.telegram_id, user_db_id=user.id
             )
-            # The receipt goes only to an address the user has proven; otherwise
-            # YOOKASSA_DEFAULT_RECEIPT_EMAIL applies, as for the other YooKassa options.
-            receipt_email = user.email if user.email and getattr(user, 'email_verified', False) else None
             if option == 'saved_card':
                 if not settings.YOOKASSA_RECURRENT_ENABLED:
                     raise HTTPException(status_code=400, detail='Saved payments are unavailable')
