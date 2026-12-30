@@ -1,6 +1,7 @@
 """Telegram controls for HWID review and default notification texts."""
 
 import html
+from datetime import datetime, timedelta, timezone
 
 from aiogram import types
 from aiogram.fsm.context import FSMContext
@@ -28,7 +29,7 @@ LABELS = {
     'channel': 'Каналы',
     'recipients': 'При блокировке',
     'warning_recipients': 'Предупреждения',
-    'warn_before': 'Предупредить за один триал до порога',
+    'warn_before': 'Предупредить за один аккаунт до порога',
     'alerts': 'Действия в админ-канал',
     'threshold': 'С какого аккаунта (2–50)',
     'interval': 'Период, минут (15–1440)',
@@ -56,13 +57,13 @@ def home(data):
     lines = [
         '🛡 Проверка аккаунтов · HWID',
         '',
-        f'С {p.threshold}-го аккаунта с триалом на устройстве по дате регистрации. Учитываются и истёкшие триалы. Плативших не считаем.',
-        'Под блокировку попадают только активные триалы без оплаты. Администраторы и исключения защищены. Отмена начислений только вручную.',
+        f'С {p.threshold}-го аккаунта по дате регистрации. Учитываем платные подписки и триалы, включая истёкшие. Администраторов и исключения не считаем.',
+        'Блокировка касается только активных триалов без оплат. Переход на триал сам по себе не приводит к блокировке.',
         'Наблюдение ведёт журнал. В канал отправляем только успешные предупреждения и блокировки.',
         '',
         f'Исключения: {", ".join(map(str, p.exempt))[:250] or "нет"}',
     ]
-    rows = [[btn('🛡 Триалы · 2-й предупредить, с 3-го блокировать', 'preset')]]
+    rows = [[btn('🛡 Триалы · 2-й аккаунт предупредить, с 3-го блокировать', 'preset')]]
     for field, items in OPTIONS.items():
         key = getattr(p, field)
         if field in ('alerts', 'warn_before'):
@@ -88,6 +89,7 @@ def home(data):
 CATEGORIES = {
     'queue': 'На проверку',
     'trial': 'Триалы',
+    'switch': 'Платная → триал',
     'referral': 'Начисления',
     'promo': 'Промокоды',
     'done': 'Проверено',
@@ -114,6 +116,8 @@ def page_view(groups, offset, category='queue'):
             labels.append(f'{g["amount"] / 100:.2f} ₽')
         if g['trials']:
             labels.append(f'Триал ×{len(g["trials"])}')
+        if g.get('transitions'):
+            labels.append('Платная → триал')
         if g.get('warnings'):
             labels.append('Предупреждение')
         if g['repeated']:
@@ -140,6 +144,10 @@ def page_view(groups, offset, category='queue'):
     )
 
 
+def _msk(value):
+    return datetime.fromisoformat(value).astimezone(timezone(timedelta(hours=3))).strftime('%d.%m.%Y %H:%M МСК')
+
+
 def detail(g, offset, category='queue', page=0):
     key = g['key']
     lines = [
@@ -162,10 +170,18 @@ def detail(g, offset, category='queue', page=0):
         reason = a['reason'] or (
             'Кандидат' if a['eligible'] else 'Предупреждение' if a.get('warn_due') else 'До порога'
         )
-        lines.append(f'\n{a["rank"]}. #{uid} {a["name"]} · {a["created"][:10]} · {reason}')
+        position = f'Аккаунт №{a["account_rank"]}' if a['account_rank'] else 'Вне подсчёта'
+        lines.append(f'\n{position} · #{uid} {a["name"]} · {_msk(a["created"])}')
+        if a['status'] == 'blocked':
+            lines.append('🔒 Аккаунт заблокирован')
+        sub = a['subscription']
+        lines.append(sub['label'] + (' ' + _msk(sub['end']) if sub['end'] else ''))
+        lines.append('Без автоблокировки · ' + reason if a['reason'] else reason)
+        if transition := a['transition']:
+            lines.append(f'Платная → триал · у #{transition["source"]} подписка истекла {_msk(transition["ended"])}')
         if a['inviter']:
             lines.append(f'Пригласил #{a["inviter"]}' + (' 🔗 тот же HWID' if a['linked'] else ''))
-        lines.append(f'Начислено {a["earned"] / 100:.2f} ₽ · Промокоды: {", ".join(a["codes"])[:210] or "—"}')
+        lines.append(f'Начислено {a["earned"] / 100:.2f} ₽ · Промокоды: {", ".join(a["codes"])[:100] or "—"}')
         buttons = []
         if g['reviewed']:
             continue
@@ -250,7 +266,7 @@ async def controls(callback: types.CallbackQuery, db_user: User, state: FSMConte
             )
             text, rows = await confirmation(db, actor, guard.Request(kind='save', version=version, policy=updated))
             text = (
-                '2-й триал · предупредить один раз. С 3-го · блокировать. Telegram и почта, уведомлять админов.\n'
+                '2-й аккаунт · предупредить один раз. С 3-го · блокировать активный триал без оплат. Telegram и почта, уведомлять админов.\n'
                 + text
             )
             mode = 'HTML'

@@ -171,16 +171,42 @@ def protection(u, staff, policy):
         return 'Администратор'
     if u.status != 'active':
         return 'Неактивен'
-    if u.has_had_paid_subscription or any(
-        not s.is_trial and s.status in ('active', 'limited', 'trial') for s in u.subscriptions
-    ):
-        return 'Платная подписка'
+    if u.has_had_paid_subscription or any(not s.is_trial and s.status != 'pending' for s in u.subscriptions):
+        return 'Есть история платной подписки'
     if not any(
         s.is_trial and s.status in ('active', 'trial') and s.end_date and s.end_date > datetime.now(UTC)
         for s in u.subscriptions
     ):
         return 'Нет активного триала'
     return ''
+
+
+def subscription_info(subs, now):
+    # Prefer a current subscription on this device. Otherwise show the latest end.
+    if not subs:
+        return {'label': 'Нет подписки', 'end': None}
+    sub = max(
+        subs,
+        key=lambda s: (
+            s.status in ('active', 'trial', 'limited') and bool(s.end_date and s.end_date > now),
+            s.end_date or datetime.min.replace(tzinfo=UTC),
+            s.id,
+        ),
+    )
+    title = 'Триал' if sub.is_trial else 'Платная подписка'
+    if sub.status == 'pending':
+        return {'label': title + ' · ожидает активации', 'end': None}
+    if sub.status == 'expired' or (sub.end_date and sub.end_date <= now):
+        title += ' истёк' if sub.is_trial else ' истекла'
+    elif sub.status == 'disabled':
+        return {'label': title + ' · отключена' if not sub.is_trial else 'Триал отключён', 'end': None}
+    elif sub.status == 'limited':
+        title += ' · лимит исчерпан'
+    elif sub.status in ('active', 'trial'):
+        title += ' активен' if sub.is_trial else ' активна'
+        if sub.end_date:
+            title += ' до'
+    return {'label': title, 'end': sub.end_date.isoformat() if sub.end_date else None}
 
 
 async def scan(db, policy, *, report=None, legacy_filter=''):
@@ -239,31 +265,36 @@ async def scan(db, policy, *, report=None, legacy_filter=''):
         ordered = sorted((users[i] for i in members), key=lambda u: (u.created_at, u.id))
         accounts = []
         rewards = []
-        trial_rank = 0
+        account_rank = 0
+        now = datetime.now(UTC)
+        paid_ends = []
         for rank, u in enumerate(ordered, 1):
             reason = protection(u, staff, policy)
             if u.id in paid:
                 reason = reason or 'Есть оплаты'
-            conflict_subs = {a.subscription_id for a in c.accounts if a.user_id == u.id}
-            # Expired trials count as history. Only a current, unpaid trial can be acted on.
+            bindings = [a for a in c.accounts if a.user_id == u.id]
+            sub_ids = {a.subscription_id for a in bindings}
+            panels = {a.remnawave_id for a in bindings if a.remnawave_id}
+            subs = [s for s in u.subscriptions if s.id in sub_ids or (s.remnawave_id or u.remnawave_id) in panels]
             counted = (
-                u.id not in paid
-                and u.id not in staff
+                u.id not in staff
                 and u.id not in policy.exempt
                 and not is_protected_from_blocking(u)
-                and not u.has_had_paid_subscription
-                and not any(not s.is_trial and s.status in ('active', 'limited', 'trial') for s in u.subscriptions)
-                and any(s.id in conflict_subs and s.is_trial for s in u.subscriptions)
+                and any(s.status != 'pending' for s in subs)
             )
+            transition = None
             if counted:
-                trial_rank += 1
+                account_rank += 1
+                if any(s.is_trial and s.status != 'pending' for s in subs):
+                    previous = max((item for item in paid_ends if item[0] < u.created_at), default=None)
+                    if previous:
+                        transition = {'source': previous[1], 'ended': previous[0].isoformat()}
+                # Only earlier accounts on this HWID can be the source of a transition.
+                ends = [s.end_date for s in subs if not s.is_trial and s.status != 'pending' and s.end_date]
+                if ends and max(ends) <= now:
+                    paid_ends.append((max(ends), u.id))
             if not any(
-                s.id in conflict_subs
-                and s.is_trial
-                and s.status in ('active', 'trial')
-                and s.end_date
-                and s.end_date > datetime.now(UTC)
-                for s in u.subscriptions
+                s.is_trial and s.status in ('active', 'trial') and s.end_date and s.end_date > now for s in subs
             ):
                 reason = reason or 'Триал на другом устройстве'
             if unknown:
@@ -299,13 +330,15 @@ async def scan(db, policy, *, report=None, legacy_filter=''):
                     email=bool(u.email and u.email_verified),
                     status=u.status,
                     reason=reason,
-                    trial_rank=trial_rank if counted else None,
-                    eligible=counted and trial_rank >= policy.threshold and not reason,
+                    account_rank=account_rank if counted else None,
+                    subscription=subscription_info(subs, now),
+                    transition=transition,
+                    eligible=counted and account_rank >= policy.threshold and not reason,
                     warn_due=policy.warn_before
                     and policy.mode == 'block'
                     and policy.threshold > 2
                     and counted
-                    and trial_rank == policy.threshold - 1
+                    and account_rank == policy.threshold - 1
                     and not reason,
                     linked=linked,
                     inviter=u.referred_by_id,
@@ -332,7 +365,14 @@ async def scan(db, policy, *, report=None, legacy_filter=''):
         )
         key = group_id(c.hwid)
         warnings = [a['id'] for a in accounts if a['warn_due']]
-        marker = group_id(repr((trials, trial_subs, rewards, repeated)) + (repr(warnings) if warnings else ''))
+        transitions = [
+            (a['id'], a['transition']['source'], a['transition']['ended']) for a in accounts if a['transition']
+        ]
+        marker = group_id(
+            repr((trials, trial_subs, rewards, repeated))
+            + (repr(warnings) if warnings else '')
+            + (repr(transitions) if transitions else '')
+        )
         groups.append(
             dict(
                 key=key,
@@ -345,6 +385,7 @@ async def scan(db, policy, *, report=None, legacy_filter=''):
                 repeated=repeated,
                 trials=trials,
                 warnings=warnings,
+                transitions=len(transitions),
                 marker=marker,
                 reviewed=reviews.get(key) == marker,
             )
@@ -357,7 +398,12 @@ def matches(g, category='queue'):
         return True
     if g['reviewed']:
         return category == 'done'
-    flags = {'trial': g['trials'] or g.get('warnings'), 'referral': g['rewards'], 'promo': g['repeated']}
+    flags = {
+        'switch': g.get('transitions'),
+        'trial': g['trials'] or g.get('warnings'),
+        'referral': g['rewards'],
+        'promo': g['repeated'],
+    }
     return any(flags.values()) if category == 'queue' else bool(flags.get(category))
 
 

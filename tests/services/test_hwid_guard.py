@@ -352,7 +352,7 @@ async def test_trial_preset_warns_second_once_blocks_third_only(db, monkeypatch)
     assert (await db.get(ReferralEarning, 11)).reversed_at is None
 
 
-async def test_paid_user_does_not_raise_trial_rank_and_expired_counts(db):
+async def test_paying_account_counts_but_cannot_be_warned_or_blocked(db):
     (await db.get(Subscription, 1)).status = 'expired'
     db.add(
         Transaction(id=12, user_id=2, type='deposit', amount_kopeks=12000, is_completed=True, payment_method='yookassa')
@@ -360,8 +360,8 @@ async def test_paid_user_does_not_raise_trial_rank_and_expired_counts(db):
     await db.commit()
     p = guard.Policy(mode='block', warn_before=True)
     (g,) = await guard.scan(db, p)
-    assert [a['trial_rank'] for a in g['accounts']] == [1, None, 2, None]
-    assert g['trials'] == [] and g['warnings'] == [3]
+    assert [a['account_rank'] for a in g['accounts']] == [1, 2, 3, 4]
+    assert g['trials'] == [3] and g['warnings'] == []
     assert guard.matches(g, 'trial')
     assert not (await guard.scan(db, p.model_copy(update={'threshold': 2})))[0]['warnings']
 
@@ -405,3 +405,56 @@ async def test_block_report_without_delivery_and_split():
     reports = list(guard.action_reports([], ids, {}))
     assert len(reports) > 1 and all(len(r) < 4096 for r in reports)
     assert sum(r.count('🔒 Заблокирован') for r in reports) == len(ids)
+
+
+@pytest.mark.parametrize('delta', [-1, 0, 1])
+async def test_transition_requires_strictly_later_registration(db, delta):
+    from app.handlers.admin.hwid_guard import detail
+
+    end = datetime(2026, 12, 10, 21, 54, tzinfo=UTC)
+    for i, seconds in [(1, -86400), (2, -3600), (3, delta)]:
+        (await db.get(User, i)).created_at = end + timedelta(seconds=seconds)
+    paid = await db.get(Subscription, 1)
+    paid.is_trial = False
+    paid.status = 'expired'
+    paid.end_date = end
+    expired = await db.get(Subscription, 2)
+    expired.status = 'expired'
+    expired.end_date = end
+    await db.commit()
+    (g,) = await guard.scan(db, guard.Policy(mode='block', warn_before=True))
+    assert g['trials'] == [3] and not g['warnings']
+    assert guard.matches(g, 'switch') == (delta > 0)
+    assert g['accounts'][0]['subscription']['label'] == 'Платная подписка истекла'
+    assert g['accounts'][1]['subscription']['label'] == 'Триал истёк'
+    assert g['accounts'][2]['subscription']['label'] == 'Триал активен до'
+    text, _ = detail(g, 0)
+    assert '11.12.2026 00:54 МСК' in text and 'Аккаунт №3' in text
+    assert ('Платная → триал · у #1' in text) == (delta > 0)
+    if delta > 0:
+        assert g['accounts'][2]['transition']['source'] == 1
+        (g,) = await guard.scan(db, guard.Policy(threshold=5))
+        assert not g['trials'] and guard.matches(g, 'switch')
+
+
+async def test_device_scope_exempt_and_staff_do_not_change_rank(db):
+    report = await guard.HwidConflictService().scan_conflicts(db)
+    report.conflicts[0].accounts.append(HwidConflictAccount(remnawave_id=5, user_id=5, subscription_id=5))
+    (await db.get(User, 5)).created_at = datetime(2020, 1, 1, tzinfo=UTC)
+    db.add(
+        Subscription(
+            id=91,
+            user_id=1,
+            remnawave_id=91,
+            is_trial=False,
+            status='expired',
+            end_date=datetime.now(UTC) - timedelta(days=1),
+        )
+    )
+    await db.commit()
+    (g,) = await guard.scan(db, guard.Policy(exempt=[2], mode='block', warn_before=True), report=report)
+    assert [a['account_rank'] for a in g['accounts']] == [None, 1, None, 2, 3]
+    assert g['trials'] == [] and g['warnings'] == [3]
+    assert not g['transitions']
+    assert g['accounts'][-1]['subscription']['label'] == 'Платная подписка активна до'
+    assert not guard.subscription_info([], datetime.now(UTC))['end']
