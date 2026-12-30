@@ -26,7 +26,7 @@ TELEGRAM_FIELDS: dict[str, set[str]] = {
 }
 EMAIL_FIELDS: dict[str, set[str]] = {
     'basic': {'all_email'},
-    'auth_type': {'email_only', 'telegram_with_email'},
+    'auth_type': {'email_only', 'telegram_with_email', 'yandex_registration'},
     'subscription': {'active_email', 'expired_email'},
 }
 
@@ -47,7 +47,7 @@ COMMON_ATOMIC_FIELDS: dict[str, set[str]] = {
     'activity': {'custom_active_today', 'custom_inactive_week', 'custom_inactive_month'},
     'subscription_end_preset': {'expiring'},
     'tariff': set(),
-    'auth_type': {'email_only', 'telegram_with_email'},
+    'auth_type': {'email_only', 'telegram_with_email', 'yandex_registration'},
 }
 TELEGRAM_FIELDS.update(COMMON_ATOMIC_FIELDS)
 TELEGRAM_FIELDS.update({'telegram_id': set(), 'telegram_username': set()})
@@ -194,6 +194,8 @@ def _target_predicate(value: str, now: datetime) -> ColumnElement[bool]:
         return _has_subscription(active, Subscription.tariff_id == int(value.removeprefix('tariff_')))
     if value == 'email_without_telegram':
         return and_(User.telegram_id.is_(None), User.email != '')
+    if value == 'yandex_registration':
+        return User.auth_type == 'yandex'
     if value == 'email_only':
         return User.auth_type == 'email'
     if value == 'telegram_with_email':

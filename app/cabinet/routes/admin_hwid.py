@@ -43,3 +43,11 @@ async def confirm(token: str, request: Request, admin: Admin, db: DB):
         return {'result': await guard.confirm(db, bot, admin.id, token)}
     except guard.GuardError as exc:
         raise HTTPException(409, str(exc)) from exc
+
+
+@router.post('/review')
+async def review(body: guard.Review, admin: Admin, db: DB):
+    try:
+        return await guard.mark_review(db, admin.id, body)
+    except guard.GuardError as exc:
+        raise HTTPException(409, str(exc)) from exc

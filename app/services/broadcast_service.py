@@ -943,6 +943,9 @@ class EmailBroadcastService:
             elif target == 'email_without_telegram':
                 query = select(User).where(*base_conditions, User.telegram_id.is_(None), User.email != '')
 
+            elif target == 'yandex_registration':
+                query = select(User).where(*base_conditions, User.auth_type == 'yandex')
+
             elif target == 'email_only':
                 query = select(User).where(
                     *base_conditions,

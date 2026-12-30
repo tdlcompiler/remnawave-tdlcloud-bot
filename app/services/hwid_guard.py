@@ -6,7 +6,7 @@ import secrets
 import time
 from collections import defaultdict
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 import structlog
 from aiogram.exceptions import TelegramRetryAfter
@@ -47,6 +47,11 @@ class Policy(BaseModel):
         min_length=1,
         max_length=1500,
     )
+    referral_warning: str = Field(
+        default='На одном устройстве обнаружены аккаунты, связанные реферальными начислениями. Пожалуйста, не используйте дополнительные аккаунты для получения бонусов. Если это ошибка, обратитесь в поддержку.',
+        min_length=1,
+        max_length=1500,
+    )
     blocked: str = Field(
         default='Ваш аккаунт заблокирован из-за использования нескольких аккаунтов на одном устройстве. Если это ошибка, обратитесь в поддержку.',
         min_length=1,
@@ -70,12 +75,37 @@ class Policy(BaseModel):
 
 class Request(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    kind: Literal['save', 'warn', 'block', 'reverse']
+    kind: Literal['save', 'warn', 'referral', 'block', 'reverse']
     version: int
     policy: Policy | None = None
     group: str = Field(default='', pattern=r'^(?:[a-f0-9]{16})?$')
     target: int = Field(default=0, ge=0, le=2147483647)
     legacy_filter: str = ''
+    selection: list[Annotated[str, Field(pattern=r'^[a-f0-9]{16}$')]] | None = Field(default=None, max_length=10000)
+
+
+class Review(BaseModel):
+    group: str = Field(pattern=r'^[a-f0-9]{16}$')
+    marker: str = Field(pattern=r'^[a-f0-9]{16}$')
+    reviewed: bool
+
+
+async def mark_review(db, actor, change):
+    row = await state(db, True)
+    reviews = dict(row.runtime.get('reviews', {}))
+    if change.reviewed:
+        reviews[change.group] = change.marker
+    else:
+        if reviews.get(change.group) != change.marker:
+            raise GuardError('Группа изменилась. Обновите отчёт.')
+        del reviews[change.group]
+    row.runtime = {**row.runtime, 'reviews': reviews}
+    row.version += 1
+    result = 'Проверено' if change.reviewed else 'Возвращено в очередь'
+    record(row, f'#{actor} · {result} · {change.group}')
+    version = row.version
+    await db.commit()
+    return {'version': version, 'result': result}
 
 
 async def state(db, lock=False):
@@ -198,6 +228,7 @@ async def scan(db, policy, *, report=None, legacy_filter=''):
         .order_by(ReferralEarning.id)
     ):
         earnings[e.user_id].append(e)
+    reviews = (await state(db)).runtime.get('reviews', {})
     groups = []
     for c in conflicts:
         members = {a.user_id for a in c.accounts if a.user_id in users}
@@ -224,22 +255,21 @@ async def scan(db, policy, *, report=None, legacy_filter=''):
             if unknown:
                 reason = reason or 'Не все аккаунты распознаны'
             linked = u.referred_by_id in members and u.referred_by_id != u.id
-            if linked:
-                for e in earnings[u.referred_by_id]:
-                    if (
-                        e.referral_id == u.id
-                        and e.source_transaction_id
-                        and e.reason in ('referral_first_topup', 'referral_commission_topup')
-                    ):
-                        rewards.append(
-                            {
-                                'id': e.id,
-                                'source': e.source_transaction_id,
-                                'amount': e.amount_kopeks,
-                                'owner': e.user_id,
-                                'friend': u.id,
-                            }
+            for e in earnings[u.id]:
+                if (
+                    e.referral_id in members
+                    and e.referral_id != u.id
+                    and e.reason in ('referral_first_topup', 'referral_commission_topup')
+                ):
+                    rewards.append(
+                        dict(
+                            id=e.id,
+                            source=e.source_transaction_id,
+                            amount=e.amount_kopeks,
+                            owner=u.id,
+                            friend=e.referral_id,
                         )
+                    )
             match = True
             if legacy_filter:
                 from app.handlers.admin.remnawave import _account_matches_filter
@@ -259,7 +289,7 @@ async def scan(db, policy, *, report=None, legacy_filter=''):
                     linked=linked,
                     inviter=u.referred_by_id,
                     codes=codes[u.id],
-                    earned=sum(e.amount_kopeks for e in earnings[u.id]),
+                    earned=sum(r['amount'] for r in rewards if r['owner'] == u.id),
                     contact=match
                     and u.status == 'active'
                     and u.id not in policy.exempt
@@ -267,17 +297,45 @@ async def scan(db, policy, *, report=None, legacy_filter=''):
                     and not is_protected_from_blocking(u),
                 )
             )
+        by_code = defaultdict(set)
+        for a in accounts:
+            for code in a['codes']:
+                by_code[code].add(a['id'])
+        repeated = {code: sorted(ids) for code, ids in sorted(by_code.items()) if len(ids) > 1}
+        trials = [a['id'] for a in accounts if a['eligible']]
+        trial_subs = sorted(
+            (s.id, s.end_date.isoformat())
+            for uid in trials
+            for s in users[uid].subscriptions
+            if s.is_trial and s.end_date and any(x.subscription_id == s.id for x in c.accounts)
+        )
+        key = group_id(c.hwid)
+        marker = group_id(repr((trials, trial_subs, rewards, repeated)))
         groups.append(
             dict(
-                key=group_id(c.hwid),
+                key=key,
                 device='…' + c.hwid[-8:],
                 accounts=accounts,
                 rewards=rewards,
                 unknown=unknown,
                 linked=any(a['linked'] for a in accounts),
+                amount=sum(r['amount'] for r in rewards),
+                repeated=repeated,
+                trials=trials,
+                marker=marker,
+                reviewed=reviews.get(key) == marker,
             )
         )
-    return sorted(groups, key=lambda g: (not g['linked'], -len(g['accounts']), g['key']))
+    return sorted(groups, key=lambda g: (-g['amount'], -len(g['trials']), -len(g['repeated']), g['key']))
+
+
+def matches(g, category='queue'):
+    if category == 'all':
+        return True
+    if g['reviewed']:
+        return category == 'done'
+    flags = {'trial': g['trials'], 'referral': g['rewards'], 'promo': g['repeated']}
+    return any(flags.values()) if category == 'queue' else bool(flags.get(category))
 
 
 def contacts(groups, p, blocked=None):
@@ -348,13 +406,19 @@ async def plan(db, req):
     if row.version != req.version:
         raise GuardError('Настройки изменились. Обновите страницу.')
     p = Policy(**row.policy)
-    if req.legacy_filter and req.kind != 'warn':
+    if (req.legacy_filter or req.selection is not None) and req.kind != 'warn':
         raise GuardError('Фильтр доступен только для предупреждений')
     if req.kind == 'save':
+        if req.group or req.target:
+            raise GuardError('Настройки действуют на все группы')
         if not req.policy:
             raise GuardError('Не указаны настройки')
         p = req.policy
-        for label, source in [('Предупреждение', p.warning), ('Блокировка', p.blocked)]:
+        for label, source in [
+            ('Предупреждение', p.warning),
+            ('Рефералы', p.referral_warning),
+            ('Блокировка', p.blocked),
+        ]:
             try:
                 hwid_notice.render(source)
             except ValueError as exc:
@@ -362,6 +426,10 @@ async def plan(db, req):
         if p.mode != 'block':
             return p, [], {}, 'Сохранить настройки? Автоблокировка выключена.', []
     groups = await scan(db, p, legacy_filter=req.legacy_filter)
+    groups = [g for g in groups if matches(g)]
+    if req.selection is not None:
+        selected = set(req.selection)
+        groups = [g for g in groups if g['key'] in selected]
     if req.group:
         groups = [g for g in groups if g['key'] == req.group]
     if req.kind != 'save' and not groups:
@@ -375,7 +443,7 @@ async def plan(db, req):
             )
         ):
             raise GuardError('Нельзя отменить начисление администратору')
-        if not req.group or not reward:
+        if not req.group or not reward or not reward['source']:
             raise GuardError('Начисление недоступно')
         await check_reward(db, reward)
         return (
@@ -389,7 +457,16 @@ async def plan(db, req):
             reward,
         )
     blocked = set()
-    if req.kind == 'warn':
+    if req.kind in ('warn', 'referral'):
+        if req.kind == 'referral':
+            if not req.group or not req.target or not any(r['owner'] == req.target for r in groups[0]['rewards']):
+                raise GuardError('Нет начислений в этой группе')
+            p = p.model_copy(update={'warning': p.referral_warning})
+        else:
+            groups = [g for g in groups if g['trials']]
+            for g in groups:
+                for a in g['accounts']:
+                    a['contact'] = a['contact'] and not a['reason']
         if req.target:
             if not req.group:
                 raise GuardError('Выберите группу')
@@ -399,7 +476,8 @@ async def plan(db, req):
             targets = contacts(groups, p.model_copy(update={'recipients': p.warning_recipients}))
         if not targets:
             raise GuardError('Нет получателей. Проверьте фильтр, выбор аккаунтов и каналы.')
-        text = f'Отправить предупреждение #{req.target}?' if req.target else 'Отправить предупреждение?'
+        kind = 'реферальные начисления' if req.kind == 'referral' else 'пробный период'
+        text = f'Предупреждение · {kind} · #{req.target}' if req.target else f'Предупреждение · {kind}'
     else:
         blocked = {a['id'] for g in groups for a in g['accounts'] if a['eligible']}
         if req.kind == 'block':
@@ -450,7 +528,13 @@ _pending = {}
 
 def signature(plan_data):
     p, groups, targets, text, details = plan_data
-    return (p.model_dump(), [(g['key'], [a['id'] for a in g['accounts']]) for g in groups], targets, text, details)
+    return (
+        p.model_dump(),
+        [(g['key'], g['marker'], [a['id'] for a in g['accounts']]) for g in groups],
+        targets,
+        text,
+        details,
+    )
 
 
 async def preview(db, actor, req):
@@ -466,7 +550,11 @@ async def preview(db, actor, req):
     blocked = set(details) if isinstance(details, list) else set()
     messages = {}
     if req.kind == 'save' or set(targets) - blocked:
-        messages['Предупреждение'] = hwid_notice.stored(policy.warning)
+        messages['Реферальные начисления' if req.kind == 'referral' else 'Предупреждение'] = hwid_notice.stored(
+            policy.warning
+        )
+    if req.kind == 'save':
+        messages['Реферальные начисления'] = hwid_notice.stored(policy.referral_warning)
     if req.kind == 'save' or set(targets) & blocked:
         messages['После блокировки'] = hwid_notice.stored(policy.blocked)
     _pending[token] = (now + 300, actor, req, signature(data))
@@ -572,7 +660,7 @@ async def run_due(db, bot):
             await db.commit()
         return
     try:
-        groups = await scan(db, p)
+        groups = [g for g in await scan(db, p) if matches(g)]
     except Exception:
         await db.rollback()
         row = await state(db, True)
@@ -583,15 +671,7 @@ async def run_due(db, bot):
     if row.version != version:
         return
     candidates = {a['id'] for g in groups for a in g['accounts'] if a['eligible']} - set(row.runtime.get('handled', []))
-    markers = {
-        g['key']
-        + ':'
-        + ','.join(str(a['id']) for a in g['accounts'])
-        + ':'
-        + str(sum(r['amount'] for r in g['rewards']))
-        for g in groups
-        if g['linked'] or len(g['accounts']) >= p.threshold
-    }
+    markers = {g['key'] + ':' + g['marker'] for g in groups}
     new = markers - set(row.runtime.get('seen', []))
     row.runtime = {**row.runtime, 'seen': sorted(markers), 'last_scan': datetime.now(UTC).isoformat()}
     await db.commit()
@@ -600,7 +680,7 @@ async def run_due(db, bot):
         for uid in sorted(candidates):
             if await block_one(db, uid, actor, p, version):
                 blocked.add(uid)
-    text = f'HWID · групп: {len(groups)}, новых или изменённых: {len(new)}, с рефералами: {sum(g["linked"] for g in groups)}, кандидатов: {len(candidates)}, блокировок: {len(blocked)}'
+    text = f'HWID · групп: {len(groups)}, новых или изменённых: {len(new)}, с начислениями: {sum(bool(g["rewards"]) for g in groups)}, кандидатов: {len(candidates)}, блокировок: {len(blocked)}'
     if blocked:
         affected = [g for g in groups if any(a['id'] in blocked for a in g['accounts'])]
         text += ' · ' + await deliver(db, bot, p, contacts(affected, p, blocked), blocked)
@@ -614,7 +694,7 @@ async def run_due(db, bot):
             if any(key.startswith(g['key'] + ':') for key in new):
                 ids = ', '.join('#' + str(a['id']) for a in g['accounts'][:6])
                 amount = sum(r['amount'] for r in g['rewards'])
-                text += f'\n{g["device"]} · {ids}' + (f' · связь, {amount / 100:.2f} ₽' if g['linked'] else '')
+                text += f'\n{g["device"]} · {ids}' + (f' · связь, {amount / 100:.2f} ₽' if g['rewards'] else '')
         for tid in settings.get_admin_ids():
             try:
                 await bot.send_message(tid, text + '\nRemnaWave → Конфликты HWID → Проверка аккаунтов', parse_mode=None)

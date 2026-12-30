@@ -278,3 +278,27 @@ async def test_linking_vk_with_an_admin_address_does_not_fill_the_email(monkeypa
     await _link(account, provider='vk', info=_user_info(email='Admin@Example.com'))
 
     assert account.email is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('taken', [False, True])
+async def test_yandex_repeat_login_only_fills_free_address(taken):
+    account = _account(
+        email=None, email_verified=False, auth_type='yandex', yandex_id='provider-uid-1', email_change_new=None
+    )
+    db = MagicMock()
+    db.flush = AsyncMock()
+    with ExitStack() as stack:
+        mocks = _callback(
+            stack,
+            info=_user_info(email='Alice@Example.com'),
+            by_provider=account,
+            by_email=_account() if taken else None,
+            lock_user_row=AsyncMock(return_value=account),
+        )
+        await oauth_callback(provider='yandex', request=_request(), db=db)
+    assert account.email == (None if taken else 'alice@example.com')
+    assert account.email_verification_source == (None if taken else 'oauth_yandex')
+    mocks.complete.assert_not_awaited()
+    mocks.link.assert_not_awaited()
+    mocks.finalize.assert_awaited_once()

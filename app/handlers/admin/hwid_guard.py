@@ -34,6 +34,7 @@ LABELS = {
     'subject': 'Тема письма',
     'warning': 'Текст предупреждения',
     'blocked': 'Текст блокировки',
+    'referral_warning': 'Предупреждение за рефералов',
 }
 
 
@@ -73,43 +74,86 @@ def home(data):
                 btn('Исключения', 'input:exempt'),
             ],
             [btn('✍️ Предупреждение', 'input:warning'), btn('🔒 Блокировка', 'input:blocked')],
+            [btn('🔗 Предупреждение за рефералов', 'input:referral_warning')],
             [btn('Тема письма', 'input:subject'), btn('Журнал', 'log')],
-            [btn('🔎 Проверить сейчас', 'scan'), btn('📨 Предпросмотр', 'warn')],
+            [btn('🔎 Проверить сейчас', 'scan'), btn('📨 Триалы · рассылка', 'warn')],
             [types.InlineKeyboardButton(text='← Конфликты HWID', callback_data='admin_rw_hwid_conflicts')],
         ]
     )
     return '\n'.join(lines), rows
 
 
-def page_view(groups, offset):
-    rows = [
-        [btn(f'{"🔗 " if g["linked"] else ""}{g["device"]} · аккаунтов {len(g["accounts"])}', f'case:{g["key"]}:0')]
-        for g in groups[offset : offset + 8]
+CATEGORIES = {
+    'queue': 'На проверку',
+    'trial': 'Триалы',
+    'referral': 'Начисления',
+    'promo': 'Промокоды',
+    'done': 'Проверено',
+    'all': 'Все',
+}
+
+
+def page_view(groups, offset, category='queue'):
+    tabs = [
+        btn(
+            f'{"✓ " if name == category else ""}{label} · {sum(guard.matches(g, name) for g in groups)}',
+            f'page:0:{name}',
+        )
+        for name, label in CATEGORIES.items()
     ]
+    rows = [tabs[i : i + 2] for i in range(0, len(tabs), 2)]
+    groups = [g for g in groups if guard.matches(g, category)]
+    offset = min(offset, max(0, (len(groups) - 1) // 8 * 8))
+    for g in groups[offset : offset + 8]:
+        labels = []
+        if g['reviewed']:
+            labels.append('✓')
+        if g['amount']:
+            labels.append(f'{g["amount"] / 100:.2f} ₽')
+        if g['trials']:
+            labels.append(f'Триал ×{len(g["trials"])}')
+        if g['repeated']:
+            labels.append('Промокод')
+        rows.append(
+            [
+                btn(
+                    ' · '.join([g['device'], *labels]) if labels else f'{g["device"]} · {len(g["accounts"])} акк.',
+                    f'case:{g["key"]}:0:{category}:{offset}',
+                )
+            ]
+        )
     nav = []
     if offset:
-        nav.append(btn('←', f'page:{offset - 8}'))
+        nav.append(btn('←', f'page:{offset - 8}:{category}'))
     if len(groups) > offset + 8:
-        nav.append(btn('→', f'page:{offset + 8}'))
+        nav.append(btn('→', f'page:{offset + 8}:{category}'))
     if nav:
         rows.append(nav)
     rows.append(BACK)
     return (
-        f'Совпадений: {len(groups)} · 🔗 связь по приглашению\nКандидатов на блокировку: {len({a["id"] for g in groups for a in g["accounts"] if a["eligible"]})}',
+        f'{CATEGORIES[category]} · {len(groups)} групп\nСначала крупные начисления внутри группы. Совпадение устройства само по себе не доказывает нарушение.',
         rows,
     )
 
 
-def detail(g, offset):
+def detail(g, offset, category='queue', page=0):
     key = g['key']
-    lines = ['Устройство ' + g['device'], 'Сначала самые ранние регистрации. Суммы — действующие денежные начисления.']
+    lines = [
+        f'Устройство {g["device"]} · {len(g["accounts"])} акк.',
+        f'Начислено внутри группы: {g["amount"] / 100:.2f} ₽ · кандидатов: {len(g["trials"])}',
+    ]
+    for code, ids in g['repeated'].items():
+        lines.append(f'{code} · {len(ids)} аккаунтов')
+    lines = ['\n'.join(lines)[:650]]
     rows = []
     entries = g['accounts'] + g['rewards']
     for a in entries[offset : offset + 5]:
         uid = a['id']
         if 'owner' in a:
-            lines.append(f'\nПлатёж #{a["source"]} · #{a["friend"]} → #{a["owner"]} · {a["amount"] / 100:.2f} ₽')
-            rows.append([btn(f'Проверить отмену начисления №{uid}', f'reverse:{key}:{uid}')])
+            payment = f'Платёж #{a["source"]}' if a['source'] else 'Без ID платежа · отмена недоступна'
+            lines.append(f'\n{payment} · #{a["friend"]} → #{a["owner"]} · {a["amount"] / 100:.2f} ₽')
+            if a['source'] and not g['reviewed']:
+                rows.append([btn(f'Проверить отмену начисления №{uid}', f'reverse:{key}:{uid}')])
             continue
         reason = a['reason'] or ('Кандидат' if a['eligible'] else 'До порога')
         lines.append(f'\n{a["rank"]}. #{uid} {a["name"]} · {a["created"][:10]} · {reason}')
@@ -117,20 +161,35 @@ def detail(g, offset):
             lines.append(f'Пригласил #{a["inviter"]}' + (' 🔗 тот же HWID' if a['linked'] else ''))
         lines.append(f'Начислено {a["earned"] / 100:.2f} ₽ · Промокоды: {", ".join(a["codes"])[:210] or "—"}')
         buttons = []
-        if a['contact']:
-            buttons.append(btn(f'✉️ #{uid}', f'warn:{key}:{uid}'))
+        if g['reviewed']:
+            continue
+        if a['contact'] and a['earned']:
+            buttons.append(btn(f'Рефералы #{uid}', f'referral:{key}:{uid}'))
+        if a['contact'] and a['eligible']:
+            buttons.append(btn(f'Триал #{uid}', f'warn:{key}:{uid}'))
         if a['eligible']:
             buttons.append(btn(f'Блокировать #{uid}', f'block:{key}:{uid}'))
         if buttons:
             rows.append(buttons)
     nav = []
     if offset:
-        nav.append(btn('←', f'case:{key}:{offset - 5}'))
+        nav.append(btn('←', f'case:{key}:{offset - 5}:{category}:{page}'))
     if len(entries) > offset + 5:
-        nav.append(btn('→', f'case:{key}:{offset + 5}'))
+        nav.append(btn('→', f'case:{key}:{offset + 5}:{category}:{page}'))
     if nav:
         rows.append(nav)
-    rows.extend([[btn('Предупредить группу', f'warn:{key}:0')], [btn('Все совпадения', 'page:0')], BACK])
+    if g['trials'] and not g['reviewed']:
+        rows.append([btn('Предупредить о триале', f'warn:{key}:0')])
+    if guard.matches(g) or g['reviewed']:
+        rows.append(
+            [
+                btn(
+                    'Вернуть на проверку' if g['reviewed'] else '✓ Проверено',
+                    f'mark:{key}:{g["marker"]}:{int(not g["reviewed"])}:{category}:{page}',
+                )
+            ]
+        )
+    rows.extend([[btn('← К списку', f'page:{page}:{category}')], BACK])
     return '\n'.join(lines), rows
 
 
@@ -139,11 +198,11 @@ async def confirmation(db, actor, req):
     text = result['text']
     if result['blocks']:
         text += '\nID блокировки: ' + ', '.join(map(str, result['blocks']))[:200]
-    if req.kind == 'warn':
+    if req.kind in ('warn', 'referral'):
         text += '\nID получателей: ' + ', '.join(map(str, result['ids']))[:360]
     rows = [[btn('Подтвердить', 'ok:' + result['token']), btn('Отмена', 'home')]]
-    if req.kind == 'warn':
-        rows.append([btn('✍️ Изменить текст по умолчанию', 'input:warning')])
+    if req.kind in ('warn', 'referral'):
+        rows.append([btn('✍️ Изменить текст', 'input:referral_warning' if req.kind == 'referral' else 'input:warning')])
     text = html.escape(text)
     if req.kind != 'save':
         for title, body in result['messages'].items():
@@ -196,10 +255,14 @@ async def controls(callback: types.CallbackQuery, db_user: User, state: FSMConte
             await state.update_data(hg_field=field, hg_version=version)
             previous = ', '.join(map(str, p.exempt)) if field == 'exempt' else str(getattr(p, field))
             text = f'{LABELS[field]}\n\n{previous[:3200]}\n\nВведите новое значение обычным текстом.'
-            if field in ('warning', 'blocked'):
+            if field in ('warning', 'referral_warning', 'blocked'):
                 text = f'{LABELS[field]}\n\n{previous}\n\nВведите HTML или обычный текст. Доступны b, i, u, s, code, blockquote и <a href="https://example.com">ссылка</a>. Перед сохранением покажем результат.'
             rows = [BACK]
-        elif action in ('page', 'scan', 'case'):
+        elif action in ('page', 'scan', 'case', 'mark'):
+            if action == 'mark':
+                key, marker, flag, category, page = parts
+                await guard.mark_review(db, actor, guard.Review(group=key, marker=marker, reviewed=flag == '1'))
+                parts = [page, category]
             report = HwidConflictService.get_cached_report()
             if action == 'scan' or not report:
                 report = await HwidConflictService().scan_conflicts(db)
@@ -209,10 +272,12 @@ async def controls(callback: types.CallbackQuery, db_user: User, state: FSMConte
                 g = next((g for g in groups if g['key'] == parts[0]), None)
                 if not g:
                     raise guard.GuardError('Для отчёта нужны минимум два разных распознанных аккаунта.')
-                text, rows = detail(g, int(parts[1]))
+                text, rows = detail(
+                    g, int(parts[1]), parts[2] if len(parts) > 2 else 'queue', int(parts[3]) if len(parts) > 3 else 0
+                )
             else:
-                text, rows = page_view(groups, int(parts[0]) if parts else 0)
-        elif action in ('warn', 'block', 'reverse'):
+                text, rows = page_view(groups, int(parts[0]) if parts else 0, parts[1] if len(parts) > 1 else 'queue')
+        elif action in ('warn', 'referral', 'block', 'reverse'):
             req = guard.Request(
                 kind=action, version=version, group=parts[0] if parts else '', target=int(parts[1]) if parts else 0
             )
@@ -240,7 +305,7 @@ async def policy_input(message: types.Message, db_user: User, state: FSMContext,
         text, rows = await confirmation(
             db, actor, guard.Request(kind='save', version=inputs['hg_version'], policy=updated)
         )
-        if field in ('warning', 'blocked'):
+        if field in ('warning', 'referral_warning', 'blocked'):
             body = guard.hwid_notice.render(value)
             text = f'<b>Предпросмотр · {LABELS[field]}</b>\n\n{body}\n\n{text}'
         else:

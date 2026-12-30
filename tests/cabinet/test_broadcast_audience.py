@@ -693,3 +693,37 @@ def test_bot_history_names_cabinet_audience() -> None:
     from app.handlers.admin.messages import get_target_name
 
     assert get_target_name('audience') == 'По условиям из кабинета'
+
+
+@pytest.mark.asyncio
+async def test_yandex_and_no_telegram_email_audiences(monkeypatch):
+    async with memory_session(monkeypatch, TABLES) as db:
+        for i, (provider, tg, verified) in enumerate(
+            [
+                ('yandex', None, True),
+                ('email', None, True),
+                ('yandex', 123, True),
+                ('yandex', None, False),
+                ('yandex', None, True),
+            ]
+        ):
+            db.add(
+                User(
+                    auth_type=provider,
+                    telegram_id=tg,
+                    email=f'u{i}@example.org',
+                    email_verified=verified,
+                    notification_settings={'promo_offers_enabled': i != 4},
+                )
+            )
+        await db.commit()
+        for value, expected in [
+            ('yandex_registration', {0, 2}),
+            ('email_without_telegram', {0, 1}),
+            ('email_only', {1}),
+        ]:
+            audience = BroadcastAudience(conditions=[rule('auth_type', value)])
+            selected = await select_audience_users(db, audience, 'email', 'promo')
+            count, _ = await preview_audience_users(db, audience, 'email', 'promo', 0, 50)
+            assert {u.email for u in selected} == {f'u{i}@example.org' for i in expected}
+            assert count == len(expected)

@@ -109,7 +109,7 @@ async def test_preview_binding_and_shared_warning(db, monkeypatch):
     assert p.warning in preview['messages'].values()
     bot.send_message.assert_not_awaited()
     await guard.confirm(db, bot, 5, preview['token'])
-    assert bot.send_message.await_count == 3 and send.call_count == 3
+    assert bot.send_message.await_count == 2 and send.call_count == 2
     assert 'Test <b>ok</b> &amp;' in send.call_args.kwargs['body_html']
     assert bot.send_message.await_args.kwargs['parse_mode'] == 'HTML'
     assert bot.send_message.await_args.kwargs['disable_web_page_preview']
@@ -239,11 +239,71 @@ async def test_invalid_markup_never_creates_confirmation(db, field, bad):
 
 async def test_html_preview_and_email(db):
     notice = '<b>Важно</b> & 2 < 3\n<a href="https://law.tdlcloud.ru/terms">оферта</a>'
-    policy = guard.Policy(warning=notice, blocked=notice)
+    policy = guard.Policy(warning=notice, blocked=notice, referral_warning=notice)
     result = await guard.preview(db, 5, guard.Request(kind='save', policy=policy, version=0))
-    assert len(result['messages']) == 2
+    assert len(result['messages']) == 3
     for markup in result['messages'].values():
         assert '<b>Важно</b> &amp; 2 &lt; 3' in markup
         assert '<br><a href="https://law.tdlcloud.ru/terms">оферта</a>' in guard.hwid_notice.email_body(markup)
 
         assert guard.hwid_notice.email_text(markup) == 'Важно & 2 < 3\nоферта (https://law.tdlcloud.ru/terms)'
+
+
+async def test_paid_links_only_and_shared_code(db):
+    (await db.get(User, 3)).has_had_paid_subscription = True
+    (await db.get(ReferralEarning, 11)).reversed_at = datetime.now(UTC)
+    await db.commit()
+    (g,) = await guard.scan(db, guard.Policy())
+    assert g['linked'] and not guard.matches(g) and guard.matches(g, 'all')
+    assert not g['repeated']
+    db.add(PromoCodeUse(user_id=4, promocode_id=1))
+    await db.commit()
+    (g,) = await guard.scan(db, guard.Policy())
+    assert guard.matches(g, 'promo') and g['repeated'] == {'NY': [3, 4]}
+    with pytest.raises(guard.GuardError):
+        await guard.preview(db, 5, guard.Request(kind='warn', version=0))
+
+
+async def test_review_hides_until_new_signal(db):
+    from app.handlers.admin.hwid_guard import detail, page_view
+
+    (g,) = await guard.scan(db, guard.Policy())
+    key = g['key']
+    assert guard.matches(g, 'trial') and guard.matches(g, 'referral')
+    for _, rows in [page_view([g], 0), detail(g, 0, 'referral', 992)]:
+        assert all(len(b.callback_data.encode()) <= 64 for row in rows for b in row)
+    change = guard.Review(group=key, marker=g['marker'], reviewed=True)
+    await guard.mark_review(db, 5, change)
+    (done,) = await guard.scan(db, guard.Policy())
+    assert guard.matches(done, 'done') and not guard.matches(done)
+    with pytest.raises(guard.GuardError):
+        await guard.preview(db, 5, guard.Request(kind='warn', version=1))
+    await guard.mark_review(db, 5, change.model_copy(update={'reviewed': False}))
+    assert guard.matches((await guard.scan(db, guard.Policy()))[0])
+    await guard.mark_review(db, 5, change)
+    db.add(PromoCodeUse(user_id=2, promocode_id=1))
+    await db.commit()
+    (again,) = await guard.scan(db, guard.Policy())
+    assert guard.matches(again) and not again['reviewed']
+
+
+async def test_legacy_rewards_and_recipient_scope(db):
+    (await db.get(ReferralEarning, 11)).source_transaction_id = None
+    db.add(ReferralEarning(user_id=1, referral_id=5, amount_kopeks=3000, reason='referral_first_topup'))
+    await db.commit()
+    (g,) = await guard.scan(db, guard.Policy())
+    assert g['amount'] == 7200 and g['accounts'][0]['earned'] == 7200
+    key = g['key']
+    with pytest.raises(guard.GuardError):
+        await guard.preview(db, 5, guard.Request(kind='reverse', version=0, target=11, group=key))
+    preview = await guard.preview(db, 5, guard.Request(kind='referral', version=0, target=1, group=key))
+    assert preview['ids'] == [1] and guard.Policy().referral_warning in preview['messages'].values()
+    for req in [
+        guard.Request(kind='referral', version=0, target=2, group=key),
+        guard.Request(kind='warn', version=0, selection=[]),
+        guard.Request(kind='warn', version=0, group=key, target=4),
+    ]:
+        with pytest.raises(guard.GuardError):
+            await guard.preview(db, 5, req)
+    preview = await guard.preview(db, 5, guard.Request(kind='warn', version=0, selection=[key]))
+    assert set(preview['ids']) == {1, 2, 3}

@@ -4,7 +4,8 @@ from datetime import UTC, datetime
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, EmailStr, Field, TypeAdapter, ValidationError
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.cabinet.auth.registration_access import (
@@ -125,6 +126,36 @@ async def _finalize_oauth_login(
     if auth_response.campaign_bonus:
         auth_response.user = _user_to_response(user)
     return auth_response
+
+
+async def _fill_yandex_email(db: AsyncSession, user: User, info: OAuthUserInfo) -> None:
+    """Only backfill an empty profile on an exact Yandex ID login. No account merge or proof upgrade."""
+    if user.email or not info.email or not info.email_verified or user.auth_type != 'yandex':
+        return
+    try:
+        address = TypeAdapter(EmailStr).validate_python(info.email.strip()).lower()
+    except ValidationError:
+        return
+    if len(address) > 255 or is_admin_contact_email(address):
+        return
+    current = await lock_user_row(db, user.id)
+    if (
+        not current
+        or current.email
+        or current.yandex_id != info.provider_id
+        or current.status != UserStatus.ACTIVE.value
+        or current.email_change_new
+        or await get_user_by_email(db, address) is not None
+    ):
+        return
+    try:
+        async with db.begin_nested():
+            current.email = address
+            _mark_email_confirmed_by_provider(current, 'yandex')
+            await db.flush()
+    except IntegrityError:
+        # Another account took the address in the meantime. Keep OAuth login working.
+        await db.refresh(user)
 
 
 def _provider_confirms_account_email(provider: str, user_info: OAuthUserInfo, user: User) -> bool:
@@ -296,6 +327,8 @@ async def oauth_callback(
         logger.info('OAuth login for existing user', provider=provider, user_id=user.id, revived=was_deleted)
         # Вход через привязанную соцсеть — вход изнутри аккаунта. Если Google или
         # Discord подтвердили тот же адрес, что записан на аккаунте, адрес подтверждён.
+        if provider == 'yandex' and not was_deleted:
+            await _fill_yandex_email(db, user, user_info)
         proves_email = _provider_confirms_account_email(provider, user_info, user)
         if proves_email:
             _mark_email_confirmed_by_provider(user, provider)

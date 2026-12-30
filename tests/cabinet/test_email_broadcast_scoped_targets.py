@@ -213,6 +213,10 @@ async def test_verified_email_without_telegram_at_delivery(monkeypatch: pytest.M
         db.add_all([yandex, User(auth_type='email', email='unverified@example.org', email_verified=False)])
         await db.commit()
         assert await admin_broadcasts._get_email_filter_count(db, target) == 3
+        assert await admin_broadcasts._get_email_filter_count(db, 'yandex_registration') == 1
+        assert [
+            r.email for r in await email_broadcast_service._fetch_email_recipients('yandex_registration', 'promo')
+        ] == ['ya@example.org']
         (await db.get(User, ids['vip_email'])).telegram_id = 1004
         (await db.get(User, ids['base_email'])).notification_settings = {'promo_offers_enabled': False}
         await db.commit()
