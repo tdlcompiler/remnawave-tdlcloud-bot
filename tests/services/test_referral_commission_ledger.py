@@ -195,6 +195,39 @@ async def test_manual_topup_commission_references_the_deposit(monkeypatch) -> No
         assert {earning.source_transaction_id for earning in money} == {result.transaction.id}
 
 
+@pytest.mark.asyncio
+async def test_holiday_reward_is_one_reversible_credit(monkeypatch):
+    now = datetime.now(UTC)
+    monkeypatch.setattr(settings, 'REFERRAL_REWARD_SCHEME', 'legacy')
+    monkeypatch.setattr(settings, 'REFERRAL_PROMO_ENABLED', True)
+    monkeypatch.setattr(settings, 'REFERRAL_PROMO_START', (now - timedelta(days=1)).isoformat())
+    monkeypatch.setattr(settings, 'REFERRAL_PROMO_END', (now + timedelta(days=1)).isoformat())
+    monkeypatch.setattr(settings, 'REFERRAL_INVITER_BONUS_KOPEKS', 3000)
+    monkeypatch.setattr(settings, 'REFERRAL_MINIMUM_TOPUP_KOPEKS', 3000)
+    monkeypatch.setattr(settings, 'REFERRAL_FIRST_TOPUP_BONUS_KOPEKS', 3000)
+    monkeypatch.setattr(settings, 'REFERRAL_COMMISSION_PERCENT', 10)
+    monkeypatch.setattr(settings, 'REFERRAL_FIRST_PAYMENT_COMMISSION_PERCENT', None)
+    monkeypatch.setattr(settings, 'REFERRAL_MAX_COMMISSION_PAYMENTS', 2)
+    async with memory_session(monkeypatch, TABLES) as db:
+        await _seed(db)
+        for expected in [7200, 8400, 9600, 9600]:
+            source_id = await _payment(db)
+            payment = await db.get(Transaction, source_id)
+            payment.amount_kopeks = 12000
+            payment.completed_at = now
+            await db.commit()
+            assert await referral_service.process_referral_topup(db, REFEREE, 12000, source_transaction_id=source_id)
+            assert await _balance(db, PARTNER) == expected
+        assert await _balance(db, REFEREE) == 3000
+        reward = (
+            await db.execute(select(Transaction).where(Transaction.external_id.like('referral-promo:%')))
+        ).scalar_one()
+        assert reward.amount_kopeks == 7200
+        first_id = int(reward.external_id.split(':')[1])
+        await reverse_referral_commissions(db, first_id, reason=REVERSAL_REASON_PAYMENT_REFUND)
+        assert await _balance(db, PARTNER) == 2400
+
+
 # --- выключенная программа и тестовый платёж ----------------------------------------
 
 

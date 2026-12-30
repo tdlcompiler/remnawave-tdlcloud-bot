@@ -18,6 +18,7 @@ from app.database.models import (
     SubscriptionStatus,
     User,
 )
+from app.services.referral_promo import scheduled_promo
 from app.services.referral_withdrawal_service import referral_withdrawal_service
 
 from ..dependencies import get_cabinet_db, get_current_cabinet_user, get_optional_cabinet_user
@@ -90,7 +91,14 @@ async def get_referral_info(
     referral_link = (settings.get_cabinet_referral_link(user.referral_code) or '') if user.referral_code else ''
     bot_referral_link = settings.get_bot_referral_link(user.referral_code) if user.referral_code else ''
 
+    promo = scheduled_promo()
+    if promo:
+        from app.services.referral_service import calculate_referral_commission_percent
+
+        promo.first_commission_percent = await calculate_referral_commission_percent(db, user, is_first_payment=True)
+
     return ReferralInfoResponse(
+        promo=promo,
         referral_code=user.referral_code or '',
         referral_link=referral_link,
         bot_referral_link=bot_referral_link,

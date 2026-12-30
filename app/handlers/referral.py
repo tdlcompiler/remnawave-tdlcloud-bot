@@ -17,6 +17,7 @@ from app.keyboards.inline import get_referral_keyboard
 from app.keyboards.withdrawal import get_withdrawal_request_keyboard
 from app.localization.texts import get_texts
 from app.services.admin_notification_service import AdminNotificationService, NotificationCategory
+from app.services.referral_promo import scheduled_promo
 from app.services.referral_reward_service import format_reward_total
 from app.services.referral_service import calculate_referral_commission_percent
 from app.services.referral_withdrawal_service import CANCEL_NOT_FOUND, referral_withdrawal_service
@@ -165,7 +166,7 @@ async def show_referral_info(callback: types.CallbackQuery, db_user: User, db: A
 
     if not levels_scheme:
         if settings.REFERRAL_MAX_COMMISSION_PAYMENTS > 0:
-            commission_line = texts.t('REFERRAL_REWARD_COMMISSION_LIMITED').format(
+            commission_line = texts.t('REFERRAL_NEXT_LIMITED').format(
                 percent=recurring_commission_percent,
                 max_payments=settings.REFERRAL_MAX_COMMISSION_PAYMENTS,
             )
@@ -173,6 +174,10 @@ async def show_referral_info(callback: types.CallbackQuery, db_user: User, db: A
             commission_line = texts.t('REFERRAL_REWARD_COMMISSION').format(percent=recurring_commission_percent)
 
         referral_text += '\n' + commission_line + '\n\n'
+
+    if promo := scheduled_promo():
+        if notice := promo.notice(texts):
+            referral_text = notice.strip() + '\n\n' + referral_text
 
     # Show bot link
     referral_text += texts.t('REFERRAL_BOT_LINK_TITLE') + f'\n{html_escape(bot_referral_link)}\n'

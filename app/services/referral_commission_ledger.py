@@ -167,6 +167,7 @@ async def credit_referral_commission(
     campaign_id: int | None,
     source_transaction_id: int | None,
     level: int = 1,
+    promo_extra_kopeks: int = 0,
 ) -> CommissionCredit:
     """Зачисляет реферальную награду деньгами и пишет строку ledger'а одним commit.
 
@@ -218,6 +219,8 @@ async def credit_referral_commission(
             type=TransactionType.REFERRAL_REWARD,
             amount_kopeks=amount_kopeks,
             description=description,
+            # Preserve the ledger reason and a single reversible credit. See scripts/referral_promo.sql.
+            external_id=f'referral-promo:{source_transaction_id}:{promo_extra_kopeks}' if promo_extra_kopeks else None,
             commit=False,
         )
         await create_referral_earning(

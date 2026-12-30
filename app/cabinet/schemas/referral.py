@@ -4,10 +4,13 @@ from datetime import datetime
 
 from pydantic import BaseModel
 
+from app.services.referral_promo import ReferralPromo
+
 
 class ReferralInfoResponse(BaseModel):
     """Referral program info for current user."""
 
+    promo: ReferralPromo | None = None
     referral_code: str
     referral_link: str
     bot_referral_link: str = ''

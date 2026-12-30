@@ -21,10 +21,26 @@ from app.config import settings
 from app.database.crud.referral import get_user_campaign_id
 from app.database.crud.user import add_user_balance
 from app.database.models import ReferralEarning, User
+from app.services.referral_promo import first_payment_promo
 from app.utils.timezone import local_date, local_day_bounds
 
 
 logger = structlog.get_logger(__name__)
+
+
+async def _restored_amount(db, referrer, first_topup) -> int:
+    from app.services.referral_service import calculate_referral_commission_percent
+    from app.utils.user_utils import get_effective_referral_commission_percent
+
+    amount = first_topup.amount_kopeks
+    promo = await first_payment_promo(db, first_topup.user_id, amount, first_topup.id)
+    if promo:
+        rate = await calculate_referral_commission_percent(db, referrer, is_first_payment=True)
+        return promo.inviter_bonus_kopeks + int(amount * rate / 100)
+    # Preserve the existing recovery policy outside the promotion.
+    return max(
+        settings.REFERRAL_INVITER_BONUS_KOPEKS, int(amount * get_effective_referral_commission_percent(referrer) / 100)
+    )
 
 
 def _not_credited_reason(credit) -> str:
@@ -643,6 +659,7 @@ class ReferralDiagnosticsService:
         from app.services.referral_commission_ledger import credit_referral_commission
 
         campaign_id = await get_user_campaign_id(db, referral.id)
+        promo = await first_payment_promo(db, referral.id, first_topup.amount_kopeks, first_topup.id)
         name = referral.full_name or referral.username or referral.telegram_id
         await db.commit()
         return await credit_referral_commission(
@@ -652,6 +669,7 @@ class ReferralDiagnosticsService:
             amount_kopeks=amount_kopeks,
             description=f'Восстановленный бонус за реферала {name}',
             reason='referral_first_topup',
+            promo_extra_kopeks=promo.inviter_bonus_kopeks - promo.base_bonus_kopeks if promo else 0,
             campaign_id=campaign_id,
             source_transaction_id=first_topup.id,
         )
@@ -866,11 +884,7 @@ class ReferralDiagnosticsService:
                                 )
 
                         # 4. Начисляем бонус рефереру
-                        from app.utils.user_utils import get_effective_referral_commission_percent
-
-                        commission_percent = get_effective_referral_commission_percent(referrer)
-                        commission_amount = int(first_topup.amount_kopeks * commission_percent / 100)
-                        inviter_bonus = max(settings.REFERRAL_INVITER_BONUS_KOPEKS, commission_amount)
+                        inviter_bonus = await _restored_amount(db, referrer, first_topup)
 
                         if inviter_bonus > 0:
                             detail.bonus_to_referrer_kopeks = inviter_bonus
@@ -941,7 +955,6 @@ class ReferralDiagnosticsService:
             MissingBonusReport со списком ненначисленных бонусов
         """
         from app.database.models import Transaction, TransactionType
-        from app.utils.user_utils import get_effective_referral_commission_percent
 
         report = MissingBonusReport()
 
@@ -1012,9 +1025,7 @@ class ReferralDiagnosticsService:
                 continue
 
             # Бонусы НЕ начислены — добавляем в отчёт
-            commission_percent = get_effective_referral_commission_percent(referrer)
-            commission_amount = int(first_topup.amount_kopeks * commission_percent / 100)
-            referrer_bonus = max(settings.REFERRAL_INVITER_BONUS_KOPEKS, commission_amount)
+            referrer_bonus = await _restored_amount(db, referrer, first_topup)
 
             missing = MissingBonus(
                 referral_id=referral.id,

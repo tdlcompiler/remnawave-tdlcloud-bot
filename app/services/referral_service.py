@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 import redis.asyncio as aioredis
 import structlog
 from aiogram import Bot
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -23,6 +23,7 @@ from app.services.notification_delivery_service import (
     notification_delivery_service,
 )
 from app.services.referral_commission_ledger import credit_referral_commission, is_payment_fully_refunded
+from app.services.referral_promo import first_payment_promo, scheduled_promo
 from app.utils.redis_client import create_redis
 from app.utils.user_utils import get_effective_referral_commission_percent
 
@@ -897,10 +898,16 @@ async def process_referral_registration(db: AsyncSession, new_user_id: int, refe
                 inviter_notification += texts.t('REFERRAL_GIFT_UI_019').format(value1=first_payment_commission_percent)
             else:
                 inviter_notification += texts.t('REFERRAL_GIFT_UI_020')
-            if recurring_commission_percent > 0:
+            if recurring_commission_percent > 0 and settings.REFERRAL_MAX_COMMISSION_PAYMENTS > 0:
+                inviter_notification += '\n' + texts.t('REFERRAL_NEXT_LIMITED').format(
+                    percent=recurring_commission_percent, max_payments=settings.REFERRAL_MAX_COMMISSION_PAYMENTS
+                )
+            elif recurring_commission_percent > 0:
                 inviter_notification += texts.t(
                     'REFERRAL_GIFT_UI_013',
                 ).format(value1=recurring_commission_percent)
+            if promo := scheduled_promo():
+                inviter_notification += promo.notice(texts)
             await send_referral_notification(
                 bot,
                 referrer.telegram_id,
@@ -1251,6 +1258,14 @@ async def process_referral_topup(
 
                 return True
 
+            # Claim once, even when two provider callbacks arrive together.
+            claim = await db.execute(
+                update(User)
+                .where(User.id == user.id, User.has_made_first_topup.is_(False))
+                .values(has_made_first_topup=True)
+            )
+            if claim.rowcount == 0:
+                return True
             user.has_made_first_topup = True
             await db.commit()
 
@@ -1312,7 +1327,9 @@ async def process_referral_topup(
                     )
 
             commission_amount = int(topup_amount_kopeks * commission_percent / 100)
-            inviter_bonus = settings.REFERRAL_INVITER_BONUS_KOPEKS + commission_amount
+            promo = await first_payment_promo(db, user_id, topup_amount_kopeks, source_transaction_id)
+            fixed_bonus = promo.inviter_bonus_kopeks if promo else settings.REFERRAL_INVITER_BONUS_KOPEKS
+            inviter_bonus = fixed_bonus + commission_amount
 
             if inviter_bonus > 0:
                 balance_ok = await credit_referral_commission(
@@ -1322,6 +1339,7 @@ async def process_referral_topup(
                     amount_kopeks=inviter_bonus,
                     description=f'Бонус за первое пополнение реферала {user.full_name}',
                     reason='referral_first_topup',
+                    promo_extra_kopeks=fixed_bonus - promo.base_bonus_kopeks if promo else 0,
                     campaign_id=campaign_id,
                     source_transaction_id=source_transaction_id,
                 )
@@ -1340,11 +1358,9 @@ async def process_referral_topup(
                         bonus_parts = []
                         if reduced:
                             bonus_parts.append(settings.format_price(inviter_bonus))
-                        elif settings.REFERRAL_INVITER_BONUS_KOPEKS > 0:
+                        elif fixed_bonus > 0:
                             bonus_parts.append(
-                                texts.t('REFERRAL_GIFT_UI_028').format(
-                                    value1=settings.format_price(settings.REFERRAL_INVITER_BONUS_KOPEKS)
-                                )
+                                texts.t('REFERRAL_GIFT_UI_028').format(value1=settings.format_price(fixed_bonus))
                             )
                         if commission_amount > 0 and not reduced:
                             bonus_parts.append(
@@ -1353,7 +1369,9 @@ async def process_referral_topup(
                                 )
                             )
                         bonus_breakdown = ' + '.join(bonus_parts)
-                        inviter_bonus_notification = texts.t('REFERRAL_GIFT_UI_024').format(
+                        inviter_bonus_notification = texts.t(
+                            'REFERRAL_PROMO_PAID' if promo and not reduced else 'REFERRAL_GIFT_UI_024'
+                        ).format(
                             value1=html.escape(user.full_name),
                             value2=settings.format_price(topup_amount_kopeks),
                             value3=settings.format_price(inviter_bonus),
@@ -1364,7 +1382,12 @@ async def process_referral_topup(
                             referrer,
                             is_first_payment=False,
                         )
-                        if recurring_commission_percent > 0:
+                        if recurring_commission_percent > 0 and settings.REFERRAL_MAX_COMMISSION_PAYMENTS > 0:
+                            inviter_bonus_notification += '\n\n' + texts.t('REFERRAL_NEXT_LIMITED').format(
+                                percent=recurring_commission_percent,
+                                max_payments=settings.REFERRAL_MAX_COMMISSION_PAYMENTS,
+                            )
+                        elif recurring_commission_percent > 0:
                             inviter_bonus_notification += texts.t(
                                 'REFERRAL_GIFT_UI_027',
                             ).format(value1=recurring_commission_percent)
