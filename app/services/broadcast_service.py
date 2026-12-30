@@ -940,6 +940,9 @@ class EmailBroadcastService:
             if target == 'all_email':
                 query = select(User).where(*base_conditions)
 
+            elif target == 'email_without_telegram':
+                query = select(User).where(*base_conditions, User.telegram_id.is_(None), User.email != '')
+
             elif target == 'email_only':
                 query = select(User).where(
                     *base_conditions,

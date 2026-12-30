@@ -52,6 +52,7 @@ COMMON_ATOMIC_FIELDS: dict[str, set[str]] = {
 TELEGRAM_FIELDS.update(COMMON_ATOMIC_FIELDS)
 TELEGRAM_FIELDS.update({'telegram_id': set(), 'telegram_username': set()})
 EMAIL_FIELDS.update(COMMON_ATOMIC_FIELDS)
+EMAIL_FIELDS['auth_type'] = EMAIL_FIELDS['auth_type'] | {'email_without_telegram'}
 EMAIL_FIELDS['email_user'] = set()
 EMAIL_FIELDS['promo_group'] = set()
 
@@ -191,6 +192,8 @@ def _target_predicate(value: str, now: datetime) -> ColumnElement[bool]:
         return User.referred_by_id.is_(None)
     if value.startswith('tariff_'):
         return _has_subscription(active, Subscription.tariff_id == int(value.removeprefix('tariff_')))
+    if value == 'email_without_telegram':
+        return and_(User.telegram_id.is_(None), User.email != '')
     if value == 'email_only':
         return User.auth_type == 'email'
     if value == 'telegram_with_email':

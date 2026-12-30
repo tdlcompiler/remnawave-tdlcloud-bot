@@ -201,3 +201,21 @@ async def test_multi_tariff_user_gets_one_email_not_one_per_subscription(
 
     assert [r.email for r in recipients] == ['vip@example.com']
     assert count == len(recipients)
+
+
+@pytest.mark.asyncio
+async def test_verified_email_without_telegram_at_delivery(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _db(monkeypatch) as db:
+        ids = await _seed(db)
+        target = 'email_without_telegram'
+        assert admin_broadcasts._validate_email_target(target)
+        yandex = User(auth_type='yandex', email='ya@example.org', email_verified=True)
+        db.add_all([yandex, User(auth_type='email', email='unverified@example.org', email_verified=False)])
+        await db.commit()
+        assert await admin_broadcasts._get_email_filter_count(db, target) == 3
+        (await db.get(User, ids['vip_email'])).telegram_id = 1004
+        (await db.get(User, ids['base_email'])).notification_settings = {'promo_offers_enabled': False}
+        await db.commit()
+        assert await admin_broadcasts._get_email_filter_count(db, target) == 2
+        recipients = await email_broadcast_service._fetch_email_recipients(target, 'promo')
+        assert [r.email for r in recipients] == ['ya@example.org']

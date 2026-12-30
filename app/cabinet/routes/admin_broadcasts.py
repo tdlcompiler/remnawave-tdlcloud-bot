@@ -115,6 +115,7 @@ CUSTOM_FILTER_GROUPS = {
 EMAIL_FILTER_LABELS = {
     'all_email': 'Все с email',
     'email_only': 'Только email-регистрация',
+    'email_without_telegram': 'Подтверждённая почта без Telegram',
     'telegram_with_email': 'Telegram с email',
     'active_email': 'С активной подпиской',
     'expired_email': 'С истекшей подпиской',
@@ -123,6 +124,7 @@ EMAIL_FILTER_LABELS = {
 EMAIL_FILTER_GROUPS = {
     'all_email': 'basic',
     'email_only': 'auth_type',
+    'email_without_telegram': 'auth_type',
     'telegram_with_email': 'auth_type',
     'active_email': 'subscription',
     'expired_email': 'subscription',
@@ -190,6 +192,9 @@ async def _get_email_filter_count(db: AsyncSession, target: str) -> int:
 
     if target == 'all_email':
         query = select(func.count(User.id)).where(*base_conditions)
+
+    elif target == 'email_without_telegram':
+        query = select(func.count(User.id)).where(*base_conditions, User.telegram_id.is_(None), User.email != '')
 
     elif target == 'email_only':
         query = select(func.count(User.id)).where(
