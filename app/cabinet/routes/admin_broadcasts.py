@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database.models import BroadcastHistory, PromoGroup, Subscription, SubscriptionStatus, Tariff, User
 from app.handlers.admin.messages import get_target_users_count
 from app.keyboards.admin import BROADCAST_BUTTONS, DEFAULT_BROADCAST_BUTTONS
+from app.services import broadcast_schedule
 from app.services.broadcast_audience import preview_audience_users, validate_audience
 from app.services.broadcast_service import (
     EMAIL_TARGET_PROMO_GROUP_PREFIX,
@@ -48,6 +49,8 @@ from ..schemas.broadcasts import (
     EmailPreviewResponse,
     EmailRenderRequest,
     EmailRenderResponse,
+    ScheduleCreate,
+    ScheduleEdit,
     TariffFilter,
     TariffForBroadcast,
 )
@@ -161,6 +164,9 @@ def _serialize_broadcast(broadcast: BroadcastHistory) -> BroadcastResponse:
         failed_count=broadcast.failed_count,
         blocked_count=blocked,
         status=broadcast.status,
+        scheduled_at=getattr(broadcast, 'scheduled_at', None),
+        schedule_version=getattr(broadcast, 'schedule_version', 0) or 0,
+        **(getattr(broadcast, 'schedule_buttons', None) or {}),
         admin_id=broadcast.admin_id,
         admin_name=broadcast.admin_name,
         created_at=broadcast.created_at,
@@ -639,13 +645,15 @@ async def list_broadcasts(
     db: AsyncSession = Depends(get_cabinet_db),
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
+    scheduled: bool = False,
 ) -> BroadcastListResponse:
     """Get list of broadcasts with pagination."""
-    total = await db.scalar(select(func.count(BroadcastHistory.id))) or 0
-
-    result = await db.execute(
-        select(BroadcastHistory).order_by(BroadcastHistory.created_at.desc()).offset(offset).limit(limit)
-    )
+    query = select(BroadcastHistory)
+    if scheduled:
+        query = query.where(BroadcastHistory.status == 'scheduled')
+    total = await db.scalar(query.with_only_columns(func.count(BroadcastHistory.id))) or 0
+    order = BroadcastHistory.scheduled_at.asc() if scheduled else BroadcastHistory.created_at.desc()
+    result = await db.execute(query.order_by(order, BroadcastHistory.id.desc()).offset(offset).limit(limit))
     broadcasts = result.scalars().all()
 
     return BroadcastListResponse(
@@ -770,6 +778,26 @@ async def create_combined_broadcast(
     db: AsyncSession = Depends(get_cabinet_db),
 ) -> BroadcastResponse:
     """Create and start a combined broadcast (telegram/email/both)."""
+    broadcast = await prepare_broadcast(db, request, admin)
+    db.add(broadcast)
+    await db.commit()
+    await db.refresh(broadcast)
+
+    await launch_broadcast(broadcast, request)
+    await db.refresh(broadcast)
+
+    logger.info(
+        'Admin created broadcast for target',
+        admin_id=admin.id,
+        channel=request.channel,
+        broadcast_id=broadcast.id,
+        target=broadcast.target_type,
+    )
+
+    return _serialize_broadcast(broadcast)
+
+
+async def prepare_broadcast(db: AsyncSession, request: CombinedBroadcastCreateRequest, admin: User) -> BroadcastHistory:
     # Get tariff IDs for target validation
     result = await db.execute(select(Tariff.id))
     tariff_ids = {row[0] for row in result.all()}
@@ -851,7 +879,7 @@ async def create_combined_broadcast(
     media_payload = request.media
 
     # Create broadcast record
-    broadcast = BroadcastHistory(
+    return BroadcastHistory(
         target_type=target,
         audience=request.audience.model_dump(mode='json') if request.audience else None,
         message_text=request.message_text.strip() if request.message_text else None,
@@ -870,10 +898,12 @@ async def create_combined_broadcast(
         email_subject=request.email_subject.strip() if request.email_subject else None,
         email_html_content=request.email_html_content.strip() if request.email_html_content else None,
     )
-    db.add(broadcast)
-    await db.commit()
-    await db.refresh(broadcast)
 
+
+async def launch_broadcast(broadcast: BroadcastHistory, request: CombinedBroadcastCreateRequest) -> None:
+    target = broadcast.target_type
+    admin_name = broadcast.admin_name
+    media_payload = request.media
     # Start broadcasts based on channel
     if request.channel in ('telegram', 'both'):
         # Prepare media config
@@ -916,17 +946,35 @@ async def create_combined_broadcast(
 
         await email_broadcast_service.start_broadcast(broadcast.id, email_config)
 
-    await db.refresh(broadcast)
 
-    logger.info(
-        'Admin created broadcast for target',
-        admin_id=admin.id,
-        channel=request.channel,
-        broadcast_id=broadcast.id,
-        target=target,
-    )
+@router.post('/schedule', response_model=list[BroadcastResponse], status_code=201)
+async def schedule_broadcasts(
+    request: ScheduleCreate,
+    admin: User = Depends(require_permission('broadcasts:send')),
+    db: AsyncSession = Depends(get_cabinet_db),
+):
+    rows = await broadcast_schedule.create(db, admin, request)
+    return [_serialize_broadcast(row) for row in rows]
 
-    return _serialize_broadcast(broadcast)
+
+@router.put('/{broadcast_id}/schedule', response_model=BroadcastResponse)
+async def edit_schedule(
+    broadcast_id: int,
+    request: ScheduleEdit,
+    admin: User = Depends(require_permission('broadcasts:send')),
+    db: AsyncSession = Depends(get_cabinet_db),
+):
+    return _serialize_broadcast(await broadcast_schedule.edit(db, admin, broadcast_id, request))
+
+
+@router.delete('/{broadcast_id}/schedule', response_model=BroadcastResponse)
+async def cancel_schedule(
+    broadcast_id: int,
+    version: int = Query(ge=1),
+    admin: User = Depends(require_permission('broadcasts:send')),
+    db: AsyncSession = Depends(get_cabinet_db),
+):
+    return _serialize_broadcast(await broadcast_schedule.cancel(db, broadcast_id, version))
 
 
 @router.get('/{broadcast_id}', response_model=BroadcastResponse)

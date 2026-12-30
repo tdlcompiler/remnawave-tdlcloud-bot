@@ -204,6 +204,7 @@ async def main():
     signal.signal(signal.SIGTERM, killer.exit_gracefully)
 
     web_app = None
+    broadcast_scheduler = None
     monitoring_task = None
     maintenance_task = None
     version_check_task = None
@@ -920,6 +921,9 @@ async def main():
             logger.warning('Не удалось отправить стартовое уведомление', startup_notify_error=startup_notify_error)
 
         started_at = datetime.now(UTC)
+        from app.services.broadcast_schedule import run_scheduler
+
+        broadcast_scheduler = asyncio.create_task(run_scheduler(), name='broadcast-scheduler')
 
         try:
             while not killer.exit:
@@ -1006,6 +1010,9 @@ async def main():
         raise
 
     finally:
+        if broadcast_scheduler:
+            broadcast_scheduler.cancel()
+            await asyncio.gather(broadcast_scheduler, return_exceptions=True)
         if not summary_logged:
             timeline.log_summary()
             summary_logged = True

@@ -2,8 +2,9 @@
 
 from datetime import datetime
 from typing import Literal
+from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import AwareDatetime, BaseModel, Field, field_validator, model_validator
 
 from .media import TELEGRAM_FILE_ID_PATTERN
 
@@ -166,7 +167,11 @@ class BroadcastResponse(BaseModel):
     sent_count: int
     failed_count: int
     blocked_count: int = 0
-    status: str  # queued|in_progress|completed|partial|failed|cancelled|cancelling
+    scheduled_at: datetime | None = None
+    schedule_version: int = 0
+    selected_buttons: list[str] = Field(default_factory=list)
+    custom_buttons: list[CustomBroadcastButton] = Field(default_factory=list)
+    status: str  # scheduled|queued|in_progress|completed|partial|failed|cancelled|cancelling
     admin_id: int | None = None
     admin_name: str | None = None
     created_at: datetime
@@ -285,6 +290,22 @@ class CombinedBroadcastCreateRequest(BaseModel):
     # Email-specific fields
     email_subject: str | None = Field(default=None, max_length=255)
     email_html_content: str | None = Field(default=None, max_length=100000)
+
+
+class ScheduledMessage(CombinedBroadcastCreateRequest):
+    channel: Literal['telegram', 'email']
+
+
+class ScheduleCreate(BaseModel):
+    request_id: UUID
+    scheduled_at: AwareDatetime
+    messages: list[ScheduledMessage] = Field(min_length=1, max_length=2)
+
+
+class ScheduleEdit(BaseModel):
+    scheduled_at: AwareDatetime
+    version: int = Field(ge=1)
+    message: ScheduledMessage
 
 
 # ============ Email Preview ============

@@ -912,6 +912,7 @@ def get_admin_messages_keyboard(language: str = 'ru') -> InlineKeyboardMarkup:
                     text=_t(texts, 'ADMIN_MESSAGES_HISTORY', '📋 История'), callback_data='admin_msg_history'
                 ),
             ],
+            [InlineKeyboardButton(text=texts.t('PLAN_LIST'), callback_data='bplan:list:0')],
             [
                 InlineKeyboardButton(
                     text=_t(texts, 'ADMIN_PINNED_MESSAGE', '📌 Закрепленное сообщение'),

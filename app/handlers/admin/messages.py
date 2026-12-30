@@ -1,6 +1,7 @@
 import asyncio
 import html
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 import structlog
 from aiogram import Dispatcher, F, types
@@ -245,7 +246,8 @@ async def _persist_broadcast_result(
 
 @admin_required
 @error_handler
-async def show_messages_menu(callback: types.CallbackQuery, db_user: User, db: AsyncSession):
+async def show_messages_menu(callback: types.CallbackQuery, db_user: User, db: AsyncSession, state: FSMContext):
+    await state.clear()
     texts = get_texts(db_user.language)
     text = texts.t('ADMIN_MESSAGES_UI_SHOW_MESSAGES_MENU_000')
 
@@ -1118,7 +1120,10 @@ async def confirm_button_selection(callback: types.CallbackQuery, db_user: User,
         value1=target_display, value2=user_count, value3=message_text, value4=media_info, value5=buttons_info
     )
 
+    draft_id = uuid4().hex
+    await state.update_data(broadcast_draft_id=draft_id)
     keyboard = [
+        [types.InlineKeyboardButton(text=texts.t('PLAN_NEW'), callback_data=f'bplan:new:{draft_id}')],
         [
             types.InlineKeyboardButton(
                 text=texts.t('ADMIN_MESSAGES_UI_CONFIRM_BUTTON_SELECTION_075'),
@@ -1211,6 +1216,9 @@ async def confirm_broadcast(callback: types.CallbackQuery, db_user: User, state:
     media_type = data.get('media_type')
     media_file_id = data.get('media_file_id')
     media_caption = data.get('media_caption')
+    if not target or not message_text or await state.get_state() == AdminStates.scheduling_broadcast.state:
+        await callback.answer(texts.t('PLAN_CHANGED'), show_alert=True)
+        return
 
     # =========================================================================
     # КРИТИЧНО: Извлекаем ВСЕ скалярные значения из ORM-объектов СЕЙЧАС,
@@ -2157,6 +2165,13 @@ def get_target_display_name(target: str, language: str = 'ru') -> str:
 
 
 def register_handlers(dp: Dispatcher):
+    from app.handlers.admin.scheduled_messages import manage_schedule, schedule_input
+
+    dp.callback_query.register(
+        manage_schedule,
+        F.data.regexp(r'^bplan:(?:(?:list|view):[0-9]{1,10}|new:[a-f0-9]{32}|(?:time|body|subject|ask|cancel):[0-9]{1,10}:[0-9]{1,10})$'),
+    )
+    dp.message.register(schedule_input, AdminStates.scheduling_broadcast, F.text, ~F.text.startswith('/'))
     dp.callback_query.register(show_messages_menu, F.data == 'admin_messages')
     dp.callback_query.register(show_pinned_message_menu, F.data == 'admin_pinned_message')
     dp.callback_query.register(toggle_pinned_message_position, F.data == 'admin_pinned_message_position')
