@@ -455,7 +455,8 @@ class RemnaWaveAPI:
     # значение — сессия и event loop, на котором она создана. Без переиспользования каждый
     # вызов панели выполнял TLS-handshake заново и разгонял рост RSS у `rw-api` под HTTPS.
     # Сессия годна только на своём loop: на другом (тесты, asyncio.run в скриптах) она
-    # пересоздаётся. Живёт одна запись — при смене URL или ключа старая сессия закрывается.
+    # пересоздаётся. При смене параметров удаляем только свободные сессии.
+    _leases: ClassVar[dict[aiohttp.ClientSession, int]] = {}
     _shared_sessions: ClassVar[dict[tuple, tuple[aiohttp.ClientSession, asyncio.AbstractEventLoop]]] = {}
 
     @classmethod
@@ -616,20 +617,25 @@ class RemnaWaveAPI:
 
     async def _get_or_create_session(self) -> aiohttp.ClientSession:
         loop = asyncio.get_running_loop()
-        key = self._session_cache_key()
+        key = (loop, self._session_cache_key())
         shared = RemnaWaveAPI._shared_sessions
         entry = shared.get(key)
         if entry is not None and entry[1] is loop and not entry[0].closed:
             return entry[0]
 
-        # Проверка и вставка без await между ними — атомарны в пределах loop, лок не нужен.
-        session = self._build_session()
-        outdated = list(shared.values())
-        shared.clear()
-        shared[key] = (session, loop)
+        # Other clients may be reading responses while a different configuration enters.
+        outdated = [k for k, (old, _) in shared.items() if old not in self._leases]
+        for old_key in outdated:
+            old_entry = shared.get(old_key)
+            if old_entry and old_entry[0] not in self._leases:
+                await RemnaWaveAPI._dispose_session(*shared.pop(old_key))
 
-        for old_session, old_loop in outdated:
-            await RemnaWaveAPI._dispose_session(old_session, old_loop)
+        # Disposal can yield. Recheck before publishing and acquiring without another await.
+        entry = shared.get(key)
+        if entry and not entry[0].closed:
+            return entry[0]
+        session = self._build_session()
+        shared[key] = (session, loop)
         return session
 
     @staticmethod
@@ -656,15 +662,17 @@ class RemnaWaveAPI:
 
     async def __aenter__(self):
         self.session = await self._get_or_create_session()
+        self._leases[self.session] = self._leases.get(self.session, 0) + 1
         self.authenticated = True
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
-        # Сессия общая на процесс: не закрываем и не отвязываем. Один инстанс может быть
-        # в нескольких перекрывающихся `async with` (SubscriptionService.get_api_client),
-        # и выход внутреннего блока не должен ломать внешний. После close_shared_sessions()
-        # поздний запрос упадёт явно — сессия уже закрыта.
-        return None
+        # Nested contexts may share both the API instance and its connection pool.
+        count = self._leases.get(self.session, 0)
+        if count > 1:
+            self._leases[self.session] = count - 1
+        else:
+            self._leases.pop(self.session, None)
 
     async def _make_request(
         self,

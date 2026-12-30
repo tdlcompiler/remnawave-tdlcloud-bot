@@ -208,3 +208,15 @@ def test_main_shutdown_closes_shared_sessions():
 def _restore_timeouts(monkeypatch):
     monkeypatch.setattr(settings, 'REMNAWAVE_API_TOTAL_TIMEOUT', settings.REMNAWAVE_API_TOTAL_TIMEOUT)
     monkeypatch.setattr(settings, 'REMNAWAVE_API_CONNECT_TIMEOUT', settings.REMNAWAVE_API_CONNECT_TIMEOUT)
+
+
+async def test_switch_does_not_close_inflight_traffic_session():
+    async with _api(api_key='traffic') as traffic:
+        async with _api(api_key='other') as other:
+            assert traffic.session is not other.session
+            assert not traffic.session.closed
+            async with _api(api_key='traffic') as again:
+                assert again.session is traffic.session
+        assert not traffic.session.closed
+    await RemnaWaveAPI.close_shared_sessions()
+    assert traffic.session.closed

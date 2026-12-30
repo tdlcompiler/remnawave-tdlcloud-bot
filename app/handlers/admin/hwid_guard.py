@@ -1,5 +1,7 @@
 """Telegram controls for HWID review and default notification texts."""
 
+import html
+
 from aiogram import types
 from aiogram.fsm.context import FSMContext
 from pydantic import ValidationError
@@ -142,6 +144,10 @@ async def confirmation(db, actor, req):
     rows = [[btn('Подтвердить', 'ok:' + result['token']), btn('Отмена', 'home')]]
     if req.kind == 'warn':
         rows.append([btn('✍️ Изменить текст по умолчанию', 'input:warning')])
+    text = html.escape(text)
+    if req.kind != 'save':
+        for title, body in result['messages'].items():
+            text += f'\n\n<b>{title}</b>\n{body}'
     return text, rows
 
 
@@ -151,6 +157,7 @@ async def controls(callback: types.CallbackQuery, db_user: User, state: FSMConte
     actor = db_user.id
     await callback.answer()
     await state.clear()
+    mode = None
     legacy = callback.data.startswith('admin_rw_hwid_conflicts_notify:')
     _, action, *parts = callback.data.split(':')
     data = await guard.overview(db)
@@ -162,6 +169,7 @@ async def controls(callback: types.CallbackQuery, db_user: User, state: FSMConte
 
             req = guard.Request(kind='warn', version=version, legacy_filter=action)
             text, rows = await confirmation(db, actor, req)
+            mode = 'HTML'
             text = f'Фильтр: {_get_hwid_filter_label(action)} · все страницы\n' + text
         elif action == 'ok':
             text = await guard.confirm(db, callback.bot, actor, parts[0])
@@ -188,6 +196,8 @@ async def controls(callback: types.CallbackQuery, db_user: User, state: FSMConte
             await state.update_data(hg_field=field, hg_version=version)
             previous = ', '.join(map(str, p.exempt)) if field == 'exempt' else str(getattr(p, field))
             text = f'{LABELS[field]}\n\n{previous[:3200]}\n\nВведите новое значение обычным текстом.'
+            if field in ('warning', 'blocked'):
+                text = f'{LABELS[field]}\n\n{previous}\n\nВведите HTML или обычный текст. Доступны b, i, u, s, code, blockquote и <a href="https://example.com">ссылка</a>. Перед сохранением покажем результат.'
             rows = [BACK]
         elif action in ('page', 'scan', 'case'):
             report = HwidConflictService.get_cached_report()
@@ -207,11 +217,12 @@ async def controls(callback: types.CallbackQuery, db_user: User, state: FSMConte
                 kind=action, version=version, group=parts[0] if parts else '', target=int(parts[1]) if parts else 0
             )
             text, rows = await confirmation(db, actor, req)
+            mode = 'HTML'
         else:
             text, rows = home(data)
     except guard.GuardError as exc:
         text, rows = str(exc), [BACK]
-    await callback.message.edit_text(text, reply_markup=keyboard(rows), parse_mode=None, disable_web_page_preview=True)
+    await callback.message.edit_text(text, reply_markup=keyboard(rows), parse_mode=mode, disable_web_page_preview=True)
 
 
 @admin_required
@@ -222,18 +233,23 @@ async def policy_input(message: types.Message, db_user: User, state: FSMContext,
     field = inputs['hg_field']
     data = await guard.overview(db)
     try:
-        value = message.text.strip()
+        value = (message.text or '').strip()
         if field == 'exempt':
             value = [] if value == '0' else [int(x) for x in value.replace(',', ' ').split()]
         updated = guard.Policy(**{**data['policy'].model_dump(), field: value})
         text, rows = await confirmation(
             db, actor, guard.Request(kind='save', version=inputs['hg_version'], policy=updated)
         )
-        text = f'{LABELS[field]} · {str(value)[: min(1500, 3900 - len(text))]}\n' + text
+        if field in ('warning', 'blocked'):
+            body = guard.hwid_notice.render(value)
+            text = f'<b>Предпросмотр · {LABELS[field]}</b>\n\n{body}\n\n{text}'
+        else:
+            text = f'{LABELS[field]} · {html.escape(str(value)[:1500])}\n{text}'
     except guard.GuardError as exc:
-        text, rows = str(exc), [BACK]
+        await message.answer(str(exc), parse_mode=None, reply_markup=keyboard([BACK]))
+        return
     except (ValidationError, ValueError):
         await message.answer('Проверьте значение. Текст до 1500 символов, тема до 150.', reply_markup=keyboard([BACK]))
         return
     await state.clear()
-    await message.answer(text, reply_markup=keyboard(rows), parse_mode=None, disable_web_page_preview=True)
+    await message.answer(text, reply_markup=keyboard(rows), parse_mode='HTML', disable_web_page_preview=True)

@@ -2,7 +2,6 @@
 
 import asyncio
 import hashlib
-import html
 import secrets
 import time
 from collections import defaultdict
@@ -19,6 +18,7 @@ from sqlalchemy.orm import selectinload
 from app.config import settings
 from app.database.database import AsyncSessionLocal
 from app.database.models import HwidGuardState, PromoCode, PromoCodeUse, ReferralEarning, Transaction, User, UserRole
+from app.services import hwid_notice
 from app.services.hwid_conflict_service import HwidConflictService
 from app.services.rbac_bootstrap_service import is_protected_from_blocking
 
@@ -301,10 +301,10 @@ def contacts(groups, p, blocked=None):
 
 async def send_telegram(bot, telegram_id, message):
     try:
-        await bot.send_message(telegram_id, message, parse_mode=None, disable_web_page_preview=True)
+        await bot.send_message(telegram_id, message, parse_mode='HTML', disable_web_page_preview=True)
     except TelegramRetryAfter as exc:
         await asyncio.sleep(float(exc.retry_after))
-        await bot.send_message(telegram_id, message, parse_mode=None, disable_web_page_preview=True)
+        await bot.send_message(telegram_id, message, parse_mode='HTML', disable_web_page_preview=True)
 
 
 async def deliver(db, bot, p, targets, blocked):
@@ -315,7 +315,7 @@ async def deliver(db, bot, p, targets, blocked):
         u = await db.get(User, uid, populate_existing=True)
         if not u or (u.status != 'active' and uid not in blocked):
             continue
-        message = p.blocked if uid in blocked else p.warning
+        message = hwid_notice.stored(p.blocked if uid in blocked else p.warning)
         if tg and u.telegram_id:
             try:
                 await send_telegram(bot, u.telegram_id, message)
@@ -330,7 +330,8 @@ async def deliver(db, bot, p, targets, blocked):
                     email_service.send_email,
                     to_email=u.email,
                     subject=p.subject,
-                    body_html='<p>' + html.escape(message).replace('\n', '<br>') + '</p>',
+                    body_html=hwid_notice.email_body(message),
+                    body_text=hwid_notice.email_text(message),
                     queue_on_failure=False,
                 )
                 sent += int(ok)
@@ -353,6 +354,11 @@ async def plan(db, req):
         if not req.policy:
             raise GuardError('Не указаны настройки')
         p = req.policy
+        for label, source in [('Предупреждение', p.warning), ('Блокировка', p.blocked)]:
+            try:
+                hwid_notice.render(source)
+            except ValueError as exc:
+                raise GuardError(f'{label} · {exc}') from exc
         if p.mode != 'block':
             return p, [], {}, 'Сохранить настройки? Автоблокировка выключена.', []
     groups = await scan(db, p, legacy_filter=req.legacy_filter)
@@ -410,10 +416,6 @@ async def plan(db, req):
     if targets:
         if any(email for _, email in targets.values()):
             text += '\nТема: ' + p.subject
-        if set(targets) - blocked:
-            text += '\n\nПредупреждение\n' + p.warning
-        if set(targets) & blocked:
-            text += '\n\nПосле блокировки\n' + p.blocked
     return p, groups, targets, text, sorted(blocked)
 
 
@@ -460,10 +462,18 @@ async def preview(db, actor, req):
     if len(_pending) >= 100:
         raise GuardError('Слишком много открытых подтверждений')
     token = secrets.token_hex(12)
+    policy, _, targets, _, details = data
+    blocked = set(details) if isinstance(details, list) else set()
+    messages = {}
+    if req.kind == 'save' or set(targets) - blocked:
+        messages['Предупреждение'] = hwid_notice.stored(policy.warning)
+    if req.kind == 'save' or set(targets) & blocked:
+        messages['После блокировки'] = hwid_notice.stored(policy.blocked)
     _pending[token] = (now + 300, actor, req, signature(data))
     return {
         'token': token,
         'text': data[3],
+        'messages': messages,
         'ids': list(data[2]),
         'blocks': data[4] if isinstance(data[4], list) else [],
     }

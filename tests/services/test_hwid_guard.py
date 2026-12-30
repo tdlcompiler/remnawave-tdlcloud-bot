@@ -96,7 +96,7 @@ async def test_preview_binding_and_shared_warning(db, monkeypatch):
     send = Mock(return_value=True)
     monkeypatch.setattr(email_service, 'send_email', send)
     bot = AsyncMock()
-    p = guard.Policy(warning='Test <b> &', channel='both')
+    p = guard.Policy(warning='Test <b>ok</b> &amp;', channel='both')
     req = guard.Request(kind='save', policy=p, version=0)
     first, stale = [await guard.preview(db, 5, req) for _ in range(2)]
     with pytest.raises(guard.GuardError):
@@ -106,11 +106,13 @@ async def test_preview_binding_and_shared_warning(db, monkeypatch):
         with pytest.raises(guard.GuardError):
             await guard.confirm(db, bot, 5, item['token'])
     preview = await guard.preview(db, 5, guard.Request(kind='warn', version=1, legacy_filter='all'))
-    assert p.warning in preview['text']
+    assert p.warning in preview['messages'].values()
     bot.send_message.assert_not_awaited()
     await guard.confirm(db, bot, 5, preview['token'])
     assert bot.send_message.await_count == 3 and send.call_count == 3
-    assert 'Test &lt;b&gt; &amp;' in send.call_args.kwargs['body_html']
+    assert 'Test <b>ok</b> &amp;' in send.call_args.kwargs['body_html']
+    assert bot.send_message.await_args.kwargs['parse_mode'] == 'HTML'
+    assert bot.send_message.await_args.kwargs['disable_web_page_preview']
     assert bot.send_message.await_args.args[1] == p.warning
     with pytest.raises(guard.GuardError):
         await guard.confirm(db, bot, 5, preview['token'])
@@ -162,14 +164,14 @@ async def test_manual_warning_template_roundtrip_api_bot(db):
 
     actor = await db.get(User, 5)
     msg, state, cb = AsyncMock(), AsyncMock(), AsyncMock()
-    msg.text = 'Custom message'
+    msg.text = '<b>Custom message</b>'
     state.get_data.return_value = {'hg_version': 0, 'hg_field': 'warning'}
     await policy_input.__wrapped__.__wrapped__(msg, actor, state, db)
     markup = msg.answer.await_args.kwargs['reply_markup']
     cb.data = markup.inline_keyboard[0][0].callback_data
     await controls.__wrapped__.__wrapped__(cb, actor, state, db)
     info = await admin_hwid.settings(actor, db)
-    assert info['policy'].warning == 'Custom message' and info['policy'].mode == 'manual'
+    assert info['policy'].warning == msg.text and info['policy'].mode == 'manual'
     cb.data = 'admin_rw_hwid_conflicts_notify:all:1'
     await controls.__wrapped__.__wrapped__(cb, actor, state, db)
     assert 'Custom message' in cb.message.edit_text.await_args.args[0]
@@ -215,3 +217,33 @@ async def test_no_reversal_across_multiple_beneficiaries(db):
     with pytest.raises(guard.GuardError):
         await guard.preview(db, 5, req)
     assert (await db.get(User, 1)).balance_kopeks == 10000
+
+
+@pytest.mark.parametrize(
+    'bad',
+    [
+        '<b>oops',
+        '<i><b>x</i></b>',
+        '<a href="javascript:alert(1)">x</a>',
+        '<img src=x>',
+        '<b></b>',
+        '<a href="https://a" onclick="x">x</a>',
+    ],
+)
+@pytest.mark.parametrize('field', ['warning', 'blocked'])
+async def test_invalid_markup_never_creates_confirmation(db, field, bad):
+    policy = guard.Policy(**{field: bad})
+    with pytest.raises(guard.GuardError):
+        await guard.preview(db, 5, guard.Request(kind='save', policy=policy, version=0))
+
+
+async def test_html_preview_and_email(db):
+    notice = '<b>Важно</b> & 2 < 3\n<a href="https://law.tdlcloud.ru/terms">оферта</a>'
+    policy = guard.Policy(warning=notice, blocked=notice)
+    result = await guard.preview(db, 5, guard.Request(kind='save', policy=policy, version=0))
+    assert len(result['messages']) == 2
+    for markup in result['messages'].values():
+        assert '<b>Важно</b> &amp; 2 &lt; 3' in markup
+        assert '<br><a href="https://law.tdlcloud.ru/terms">оферта</a>' in guard.hwid_notice.email_body(markup)
+
+        assert guard.hwid_notice.email_text(markup) == 'Важно & 2 < 3\nоферта (https://law.tdlcloud.ru/terms)'
