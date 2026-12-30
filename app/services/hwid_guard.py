@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import re
 import secrets
 import time
 from collections import defaultdict
@@ -392,7 +393,28 @@ async def send_telegram(bot, telegram_id, message):
         await bot.send_message(telegram_id, message, parse_mode='HTML', disable_web_page_preview=True)
 
 
-async def deliver(db, bot, p, targets, blocked):
+def action_reports(groups, blocked, delivered):
+    names = {a['id']: a['name'] for g in groups for a in g['accounts']}
+    header = '<b>Проверка HWID</b>'
+    lines = [header]
+    size = len(header)
+    for uid in sorted(blocked | delivered.keys()):
+        action = '🔒 Заблокирован' if uid in blocked else '⚠️ Предупреждён'
+        name = names.get(uid, '')
+        label = ' ' + name if re.fullmatch(r'@[a-zA-Z0-9_]{1,32}', name) else ''
+        channels = ', '.join(delivered.get(uid, []))
+        line = f'{action} · #{uid}{label}' + (f' · {channels}' if channels else '')
+        if size + len(line) > 3500:
+            yield '\n'.join(lines)
+            lines = [header]
+            size = len(header)
+        lines.append(line)
+        size += len(line) + 2
+    if len(lines) > 1:
+        yield '\n'.join(lines)
+
+
+async def deliver(db, bot, p, targets, blocked, *, delivered=None):
     from app.cabinet.services.email_service import email_service
 
     sent = failed = 0
@@ -404,6 +426,8 @@ async def deliver(db, bot, p, targets, blocked):
         if tg and u.telegram_id:
             try:
                 await send_telegram(bot, u.telegram_id, message)
+                if delivered is not None:
+                    delivered.setdefault(uid, []).append('Telegram')
                 sent += 1
                 await asyncio.sleep(0.05)
             except Exception:
@@ -419,6 +443,8 @@ async def deliver(db, bot, p, targets, blocked):
                     body_text=hwid_notice.email_text(message),
                     queue_on_failure=False,
                 )
+                if ok and delivered is not None:
+                    delivered.setdefault(uid, []).append('Email')
                 sent += int(ok)
                 failed += int(not ok)
             except Exception:
@@ -716,8 +742,11 @@ async def run_due(db, bot):
         for uid in sorted(candidates):
             if await block_one(db, uid, actor, p, version):
                 blocked.add(uid)
-    text = (f'Новых или изменённых групп · {len(new)}\n'
-            f'Кандидатов на блокировку · {len(candidates)}. Заблокировано · {len(blocked)}')
+    text = (
+        f'Новых или изменённых групп · {len(new)}\n'
+        f'Кандидатов на блокировку · {len(candidates)}. Заблокировано · {len(blocked)}'
+    )
+    delivered = {}
     if early:
         row = await state(db, True)
         if row.version != version:
@@ -727,26 +756,29 @@ async def run_due(db, bot):
         # Claim before sending, so repeated scans cannot notify the same account twice.
         row.runtime = {**row.runtime, 'warned': sorted(set(row.runtime.get('warned', [])) | set(early))}
         await db.commit()
-        text += f' · предупреждений: {len(early)} · ' + await deliver(db, bot, p, early, set())
+        summary = await deliver(db, bot, p, early, set(), delivered=delivered)
+        text += f' · предупреждений: {len(delivered)} · {summary}'
     if blocked:
         affected = [g for g in groups if any(a['id'] in blocked for a in g['accounts'])]
         text += ' · ' + await deliver(
-            db, bot, p, {uid: v for uid, v in contacts(affected, p, blocked).items() if uid not in early}, blocked
+            db,
+            bot,
+            p,
+            {uid: v for uid, v in contacts(affected, p, blocked).items() if uid not in early},
+            blocked,
+            delivered=delivered,
         )
     row = await state(db, True)
     record(row, text)
     await db.commit()
-    if p.alerts and (new or blocked or early):
+    if p.alerts and (blocked or delivered):
         from app.services.admin_notification_service import AdminNotificationService, NotificationCategory
 
-        # No account lists, device identifiers or payment details in channel messages.
         try:
             notifier = AdminNotificationService(bot)
             if notifier.resolve_recipient_role() == 'group':
-                await notifier.send_admin_notification(
-                    '<b>Проверка HWID</b>\n' + text + '\nRemnaWave → Конфликты HWID → Проверка аккаунтов',
-                    category=NotificationCategory.TRIALS,
-                )
+                for report in action_reports(groups, blocked, delivered):
+                    await notifier.send_admin_notification(report, category=NotificationCategory.TRIALS)
         except Exception:
             logger.warning('HWID channel notification failed')
 

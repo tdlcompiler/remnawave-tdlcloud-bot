@@ -190,10 +190,10 @@ async def test_never_block_paid_or_unknown(db):
     assert group['unknown'] and not any(a['eligible'] for a in group['accounts'])
 
 
-async def test_alerts_are_deduplicated_and_never_contact_users_in_watch_mode(db, monkeypatch):
+async def test_watch_mode_only_logs_even_for_new_groups(db, monkeypatch):
     bot = AsyncMock()
     from app.config import settings
-    from app.services.admin_notification_service import AdminNotificationService, NotificationCategory
+    from app.services.admin_notification_service import AdminNotificationService
 
     monkeypatch.setattr(settings, 'ADMIN_IDS', '99999')
     monkeypatch.setattr(settings, 'ADMIN_NOTIFICATIONS_CHAT_ID', '-10001234')
@@ -209,9 +209,7 @@ async def test_alerts_are_deduplicated_and_never_contact_users_in_watch_mode(db,
     await db.commit()
     await guard.run_due(db, bot)
     bot.send_message.assert_not_awaited()
-    channel.assert_awaited_once()
-    assert channel.await_args.kwargs['category'] == NotificationCategory.TRIALS
-    assert '#1' not in channel.await_args.args[0] and '12345678' not in channel.await_args.args[0]
+    channel.assert_not_awaited()
     UserService.block_user.assert_not_awaited()
 
 
@@ -335,12 +333,17 @@ async def test_trial_preset_warns_second_once_blocks_third_only(db, monkeypatch)
     await controls.__wrapped__.__wrapped__(cb, admin, AsyncMock(), db)
     policy = (await guard.overview(db))['policy']
     assert policy.warn_before and policy.mode == 'block' and policy.channel == 'both'
-    monkeypatch.setattr('app.config.settings.ADMIN_NOTIFICATIONS_CHAT_ID', None)
+    channel = mock_channel(monkeypatch)
     for _ in range(2):
         await guard.run_due(db, cb.bot)
         row = await guard.state(db)
         row.runtime = {**row.runtime, 'next': 0}
         await db.commit()
+    channel.assert_awaited_once()
+    assert channel.await_args.args[0].splitlines()[1:] == [
+        '⚠️ Предупреждён · #2 · Telegram',
+        '🔒 Заблокирован · #3 · Email',
+    ]
     assert row.runtime['warned'] == [2]
     assert row.runtime['handled'] == [3]
     assert UserService.block_user.await_count == 1 and UserService.block_user.await_args.args[1] == 3
@@ -361,3 +364,44 @@ async def test_paid_user_does_not_raise_trial_rank_and_expired_counts(db):
     assert g['trials'] == [] and g['warnings'] == [3]
     assert guard.matches(g, 'trial')
     assert not (await guard.scan(db, p.model_copy(update={'threshold': 2})))[0]['warnings']
+
+
+def mock_channel(monkeypatch):
+    from app.services.admin_notification_service import AdminNotificationService
+
+    monkeypatch.setattr('app.config.settings.ADMIN_NOTIFICATIONS_CHAT_ID', '-10001234')
+    monkeypatch.setattr('app.config.settings.ADMIN_NOTIFICATIONS_ENABLED', True)
+    channel = AsyncMock(return_value=True)
+    monkeypatch.setattr(AdminNotificationService, '_send_message', channel)
+    return channel
+
+
+@pytest.mark.parametrize('success', [True, False])
+async def test_only_accepted_warnings_reach_channel(db, monkeypatch, success):
+    from app.cabinet.services.email_service import email_service
+
+    channel = mock_channel(monkeypatch)
+    monkeypatch.setattr(email_service, 'send_email', Mock(return_value=success))
+    user = await db.get(User, 3)
+    user.username = 'trialuser'
+    user.telegram_id = 1003
+    await db.commit()
+    bot = AsyncMock()
+    if not success:
+        bot.send_message.side_effect = RuntimeError('unreachable')
+    p = guard.Policy(mode='block', threshold=4, channel='both', warn_before=True)
+    req = guard.Request(kind='save', version=0, policy=p)
+    await guard.confirm(db, bot, 5, (await guard.preview(db, 5, req))['token'])
+    await guard.run_due(db, bot)
+    if success:
+        channel.assert_awaited_once()
+        assert channel.await_args.args[0].splitlines()[1:] == ['⚠️ Предупреждён · #3 @trialuser · Telegram, Email']
+    else:
+        channel.assert_not_awaited()
+
+
+async def test_block_report_without_delivery_and_split():
+    ids = set(range(1, 501))
+    reports = list(guard.action_reports([], ids, {}))
+    assert len(reports) > 1 and all(len(r) < 4096 for r in reports)
+    assert sum(r.count('🔒 Заблокирован') for r in reports) == len(ids)
