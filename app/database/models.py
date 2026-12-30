@@ -4377,6 +4377,7 @@ class BroadcastHistory(Base):
     total_count = Column(Integer, default=0)
     sent_count = Column(Integer, default=0)
     failed_count = Column(Integer, default=0)
+    email_retry_stats = Column(JSON(none_as_null=True), nullable=True)
     blocked_count = Column(Integer, default=0)
     status = Column(String(50), default='in_progress')
     scheduled_at = Column(AwareDateTime(), nullable=True, index=True)

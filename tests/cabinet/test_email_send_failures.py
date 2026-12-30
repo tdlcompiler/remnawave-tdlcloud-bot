@@ -193,3 +193,66 @@ class TestUnexpectedErrors:
 
         assert records == ['Failed to send email to']
         assert service._cooldown_left() == 0
+
+
+@pytest.mark.parametrize(
+    'error',
+    [
+        smtplib.SMTPRecipientsRefused({'user@example.com': (451, b'Too busy')}),
+        smtplib.SMTPDataError(450, b'Later'),
+        smtplib.SMTPConnectError(421, b'Later'),
+        smtplib.SMTPSenderRefused(452, b'Later', 'sender@example.com'),
+    ],
+)
+def test_broadcast_reports_explicit_temporary_refusals(service, monkeypatch, error):
+    from app.cabinet.services.email_service import TemporarySMTPRefusal
+
+    _fail_with(service, monkeypatch, error)
+    with pytest.raises(TemporarySMTPRefusal):
+        service.send_email(
+            to_email='user@example.com', subject='s', body_html='x', queue_on_failure=False, raise_on_temporary=True
+        )
+    assert service._cooldown_left() == 0
+
+
+@pytest.mark.parametrize(
+    'error',
+    [
+        smtplib.SMTPRecipientsRefused({'user@example.com': (550, b'Unknown')}),
+        smtplib.SMTPServerDisconnected(),
+        TimeoutError(),
+    ],
+)
+def test_broadcast_does_not_retry_permanent_or_unknown_result(service, monkeypatch, error):
+    _fail_with(service, monkeypatch, error)
+    assert not service.send_email(
+        to_email='user@example.com', subject='s', body_html='x', queue_on_failure=False, raise_on_temporary=True
+    )
+
+
+def test_quit_error_after_acceptance_is_not_a_retry(service, monkeypatch):
+    @contextmanager
+    def quit_failed():
+        yield MagicMock()
+        raise smtplib.SMTPResponseException(421, b'closing')
+
+    monkeypatch.setattr(service, '_get_smtp_connection', quit_failed)
+    assert service.send_email(
+        to_email='user@example.com', subject='s', body_html='x', queue_on_failure=False, raise_on_temporary=True
+    )
+
+
+def test_quit_refusal_cannot_turn_uncertain_delivery_into_retry(service, monkeypatch):
+    @contextmanager
+    def quit_failed():
+        smtp = MagicMock()
+        smtp.sendmail.side_effect = TimeoutError()
+        try:
+            yield smtp
+        finally:
+            raise smtplib.SMTPResponseException(421, b'closing')
+
+    monkeypatch.setattr(service, '_get_smtp_connection', quit_failed)
+    assert not service.send_email(
+        to_email='user@example.com', subject='s', body_html='x', queue_on_failure=False, raise_on_temporary=True
+    )

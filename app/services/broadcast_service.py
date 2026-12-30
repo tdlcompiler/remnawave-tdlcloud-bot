@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import functools
 import html
 import re
 from collections.abc import Callable
@@ -19,7 +18,7 @@ from aiogram.exceptions import (
     TelegramServerError,
 )
 from aiogram.types import InlineKeyboardMarkup
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import InterfaceError, SQLAlchemyError
 
 from app.database.database import AsyncSessionLocal
@@ -54,9 +53,11 @@ _TG_MAX_RETRIES = 3  # retry при FloodWait / transient errors
 _PROGRESS_UPDATE_MESSAGES = 500
 _PROGRESS_MIN_INTERVAL_SEC = 5.0
 
-# Email broadcast rate limiting: max 8 emails per second
-EMAIL_RATE_LIMIT = 8
-EMAIL_BATCH_SIZE = 50
+# Separate the SMTP connection ceiling from pacing. One semaphore per worker.
+_EMAIL_CONCURRENCY = 4
+_EMAIL_RETRY_DELAYS = (15, 45, 120)
+_EMAIL_BATCH_SIZE = 20
+_EMAIL_BATCH_PAUSE = 2.5
 
 
 # Текст отказа Telegram в логе: хватает, чтобы отличить MEDIA_CAPTION_TOO_LONG от
@@ -770,6 +771,37 @@ def _strip_header_breaks(value: str) -> str:
     return _HEADER_BREAKS.sub(' ', value).strip()
 
 
+@dataclass
+class _EmailProgress:
+    sent: int = 0
+    failed: int = 0
+    attempts: int = 0
+    recovered: int = 0
+    pending: int = 0
+    exhausted: int = 0
+    skipped: int = 0
+    next_at: int = 0
+
+    def stats(self) -> dict[str, int]:
+        return dict(
+            attempts=self.attempts,
+            recovered=self.recovered,
+            pending=self.pending,
+            exhausted=self.exhausted,
+            skipped=self.skipped,
+            next_at=self.next_at,
+        )
+
+
+def _unique_recipients(rows: list[_EmailRecipient]) -> list[_EmailRecipient]:
+    unique = {}
+    for r in rows:
+        key = r.email.strip().casefold()
+        if key:
+            unique.setdefault(key, r)
+    return list(unique.values())
+
+
 class EmailBroadcastService:
     """Handles email broadcast execution triggered from the admin web API."""
 
@@ -777,6 +809,7 @@ class EmailBroadcastService:
         self._email_service: EmailService | None = None
         self._tasks: dict[int, _BroadcastTask] = {}
         self._lock = asyncio.Lock()
+        self._slots = asyncio.Semaphore(_EMAIL_CONCURRENCY)
 
     def set_email_service(self, email_service: EmailService) -> None:
         """Set email service instance."""
@@ -830,68 +863,50 @@ class EmailBroadcastService:
         cancel_event: asyncio.Event,
     ) -> None:
         """Execute email broadcast."""
-        sent_count = 0
-        failed_count = 0
-
+        progress = _EmailProgress()
+        owns_send = False
         try:
-            if cancel_event.is_set():
-                await self._mark_cancelled(broadcast_id, sent_count, failed_count)
-                return
-
-            # Update status to in_progress
             async with AsyncSessionLocal() as session:
-                broadcast = await session.get(BroadcastHistory, broadcast_id)
-                if not broadcast:
-                    logger.error('Broadcast record not found', broadcast_id=broadcast_id)
-                    return
-
-                broadcast.status = 'in_progress'
-                broadcast.sent_count = 0
-                broadcast.failed_count = 0
+                # Single atomic claim, also across scheduler processes. Never reset a claimed send.
+                claimed = await session.scalar(
+                    update(BroadcastHistory)
+                    .where(
+                        BroadcastHistory.id == broadcast_id,
+                        BroadcastHistory.email_retry_stats.is_(None),
+                        (BroadcastHistory.status == 'queued')
+                        | ((BroadcastHistory.channel == 'both') & (BroadcastHistory.status == 'in_progress')),
+                    )
+                    .values(status='in_progress', email_retry_stats=progress.stats())
+                    .returning(BroadcastHistory.id)
+                )
                 await session.commit()
+                if claimed is None:
+                    return
+                owns_send = True
 
-            # Fetch email recipients
-            recipients = await self._fetch_email_recipients(config.target, config.category, config.audience)
-
-            # Update total count
+            recipients = _unique_recipients(
+                await self._fetch_email_recipients(config.target, config.category, config.audience)
+            )
             async with AsyncSessionLocal() as session:
                 broadcast = await session.get(BroadcastHistory, broadcast_id)
                 if not broadcast:
-                    logger.error('Broadcast record deleted before start', broadcast_id=broadcast_id)
                     return
-
                 broadcast.total_count = len(recipients)
                 await session.commit()
-
-            if cancel_event.is_set():
-                await self._mark_cancelled(broadcast_id, sent_count, failed_count)
-                return
-
-            if not recipients:
-                logger.info('Email broadcast : no recipients found', broadcast_id=broadcast_id)
-                await self._mark_finished(broadcast_id, sent_count, failed_count, cancelled=False)
-                return
-
-            # Send emails with rate limiting
-            sent_count, failed_count, was_cancelled = await self._send_emails(
-                broadcast_id,
-                recipients,
-                config,
-                cancel_event,
-            )
-
-            if was_cancelled:
-                logger.info('Email broadcast was cancelled during execution', broadcast_id=broadcast_id)
-                return
-
-            await self._mark_finished(broadcast_id, sent_count, failed_count, cancelled=False)
-
+            await self._send_emails(broadcast_id, recipients, config, cancel_event, progress)
+            status = 'cancelled' if cancel_event.is_set() else ('partial' if progress.failed else 'completed')
         except asyncio.CancelledError:
-            await self._mark_cancelled(broadcast_id, sent_count, failed_count)
-            raise
+            status = 'cancelled'
         except Exception as exc:
             logger.exception('Critical error in email broadcast', broadcast_id=broadcast_id, exc=exc)
-            await self._mark_failed(broadcast_id, sent_count, failed_count)
+            status = 'failed'
+
+        if not owns_send:
+            return
+        progress.pending = progress.next_at = 0
+        await self._safe_status_update(
+            broadcast_id, progress.sent, progress.failed, status=status, retry_stats=progress.stats()
+        )
 
     async def _fetch_email_recipients(
         self, target: str, category: str = 'system', audience: BroadcastAudience | None = None
@@ -1041,94 +1056,108 @@ class EmailBroadcastService:
         recipients: list[_EmailRecipient],
         config: EmailBroadcastConfig,
         cancel_event: asyncio.Event,
-    ) -> tuple[int, int, bool]:
-        """
-        Отправляет email-рассылку с rate limiting.
-
-        Использует run_in_executor для синхронного SMTP, ограничивая
-        параллельность семафором EMAIL_RATE_LIMIT.
-        """
-        sent_count = 0
-        failed_count = 0
-        last_progress_count = 0
-        last_progress_time: float = 0.0
-
+        progress: _EmailProgress,
+    ) -> None:
+        from app.cabinet.services.email_service import TemporarySMTPRefusal
         from app.cabinet.services.email_unsubscribe import build_unsubscribe_url
 
-        semaphore = asyncio.Semaphore(EMAIL_RATE_LIMIT)
+        service = self._email_service
+        assert service is not None
 
-        async def send_single_email(recipient: _EmailRecipient) -> bool | None:
-            """Отправляет один email."""
-            async with semaphore:
+        async def save():
+            await self._safe_status_update(
+                broadcast_id,
+                progress.sent,
+                progress.failed,
+                status='in_progress',
+                update_completed_at=False,
+                retry_stats=progress.stats(),
+            )
+
+        async def pause(seconds: float):
+            if seconds > 0:
+                try:
+                    await asyncio.wait_for(cancel_event.wait(), timeout=seconds)
+                except TimeoutError:
+                    pass
+
+        async def send(recipient: _EmailRecipient, retry: bool) -> bool | None:
+            async with self._slots:
                 if cancel_event.is_set():
                     return None
-
-                # Системные рассылки отписке не подлежат — заголовок им не ставим.
                 unsubscribe_url = (
                     build_unsubscribe_url(recipient.user_id, recipient.email)
                     if config.category in ('news', 'promo')
                     else ''
                 )
-                subject, html_content = self.render_email(
+                subject, body = self.render_email(
                     config.email_subject, config.email_html_content, recipient, unsubscribe_url
                 )
+                if retry:
+                    progress.attempts += 1
+                return await asyncio.to_thread(
+                    service.send_email,
+                    to_email=recipient.email,
+                    subject=subject,
+                    body_html=body,
+                    unsubscribe_url=unsubscribe_url or None,
+                    queue_on_failure=False,
+                    raise_on_temporary=True,
+                )
 
-                try:
-                    loop = asyncio.get_event_loop()
-                    success = await loop.run_in_executor(
-                        None,
-                        functools.partial(
-                            self._email_service.send_email,
-                            to_email=recipient.email,
-                            subject=subject,
-                            body_html=html_content,
-                            unsubscribe_url=unsubscribe_url or None,
-                            # Рассылки не ставим в очередь повторов: обрыв SMTP
-                            # посреди рассылки забил бы её тысячами писем,
-                            # которые потом сутки долбились бы повторами.
-                            queue_on_failure=False,
-                        ),
-                    )
-                    return success
-                except Exception as exc:
-                    logger.error(
-                        'Ошибка отправки email рассылки', broadcast_id=broadcast_id, email=recipient.email, exc=exc
-                    )
-                    return False
+        current = recipients
+        for round_no, delay in enumerate((0, *_EMAIL_RETRY_DELAYS)):
+            if not current or cancel_event.is_set():
+                return
+            if round_no:
+                progress.next_at = int(datetime.now(UTC).timestamp()) + delay
+                await save()
+                await pause(delay)
+                if cancel_event.is_set():
+                    return
+                progress.next_at = 0
+                # Never expand a retry to new accounts, changed addresses or opt-outs.
+                fresh = await self._fetch_email_recipients(config.target, config.category, config.audience)
+                allowed = {(r.user_id, r.email) for r in fresh}
+                eligible = [r for r in current if (r.user_id, r.email) in allowed]
+                progress.skipped += len(current) - len(eligible)
+                current = eligible
+                progress.pending = len(current)
+                await save()
 
-        for i in range(0, len(recipients), EMAIL_BATCH_SIZE):
-            if cancel_event.is_set():
-                await self._mark_cancelled(broadcast_id, sent_count, failed_count)
-                return sent_count, failed_count, True
-
-            batch = recipients[i : i + EMAIL_BATCH_SIZE]
-            tasks = [send_single_email(r) for r in batch]
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-
-            for result in results:
-                if result is True:
-                    sent_count += 1
-                elif result is None:
-                    pass  # Cancelled or skipped
-                else:
-                    failed_count += 1
-
-            # Обновляем прогресс периодически
-            processed = sent_count + failed_count
-            now = asyncio.get_event_loop().time()
-            if (
-                processed - last_progress_count >= _PROGRESS_UPDATE_MESSAGES
-                or now - last_progress_time >= _PROGRESS_MIN_INTERVAL_SEC
-                or i + EMAIL_BATCH_SIZE >= len(recipients)
-            ):
-                await self._update_progress(broadcast_id, sent_count, failed_count)
-                last_progress_count = processed
-                last_progress_time = now
-
-            # Rate limiting: ~8 emails/sec
-            await asyncio.sleep(EMAIL_BATCH_SIZE / EMAIL_RATE_LIMIT)
-
-        return sent_count, failed_count, False
+            pending = []
+            for start in range(0, len(current), _EMAIL_BATCH_SIZE):
+                if start:
+                    await pause(_EMAIL_BATCH_PAUSE)
+                if cancel_event.is_set():
+                    return
+                batch = current[start : start + _EMAIL_BATCH_SIZE]
+                results = await asyncio.gather(*(send(r, round_no > 0) for r in batch), return_exceptions=True)
+                for recipient, result in zip(batch, results, strict=True):
+                    if result is None and cancel_event.is_set():
+                        continue
+                    if round_no:
+                        progress.pending -= 1
+                    if result is True:
+                        progress.sent += 1
+                        if round_no:
+                            progress.recovered += 1
+                    elif isinstance(result, TemporarySMTPRefusal) and round_no < len(_EMAIL_RETRY_DELAYS):
+                        pending.append(recipient)
+                        progress.pending += 1
+                    else:
+                        progress.failed += 1
+                        if isinstance(result, TemporarySMTPRefusal):
+                            progress.exhausted += 1
+                        if isinstance(result, Exception):
+                            logger.warning(
+                                'Broadcast email delivery failed',
+                                broadcast_id=broadcast_id,
+                                reason=type(result).__name__,
+                                attempt=round_no + 1,
+                            )
+                await save()
+            current = pending
 
     @staticmethod
     def _render_template(
@@ -1180,27 +1209,6 @@ class EmailBroadcastService:
         )
         return render(subject, recipient, unsubscribe_url, as_html=False), body_html
 
-    async def _mark_finished(
-        self,
-        broadcast_id: int,
-        sent_count: int,
-        failed_count: int,
-        *,
-        cancelled: bool,
-    ) -> None:
-        """Mark broadcast as finished."""
-        status = 'cancelled' if cancelled else ('completed' if failed_count == 0 else 'partial')
-        await self._safe_status_update(broadcast_id, sent_count, failed_count, status=status)
-
-    async def _mark_cancelled(
-        self,
-        broadcast_id: int,
-        sent_count: int,
-        failed_count: int,
-    ) -> None:
-        """Mark broadcast as cancelled."""
-        await self._mark_finished(broadcast_id, sent_count, failed_count, cancelled=True)
-
     async def _mark_failed(
         self,
         broadcast_id: int,
@@ -1210,21 +1218,6 @@ class EmailBroadcastService:
         """Mark broadcast as failed."""
         await self._safe_status_update(broadcast_id, sent_count, failed_count, status='failed')
 
-    async def _update_progress(
-        self,
-        broadcast_id: int,
-        sent_count: int,
-        failed_count: int,
-    ) -> None:
-        """Update broadcast progress."""
-        await self._safe_status_update(
-            broadcast_id,
-            sent_count,
-            failed_count,
-            status='in_progress',
-            update_completed_at=False,
-        )
-
     async def _safe_status_update(
         self,
         broadcast_id: int,
@@ -1233,6 +1226,7 @@ class EmailBroadcastService:
         *,
         status: str,
         update_completed_at: bool = True,
+        retry_stats: dict[str, int] | None = None,
     ) -> None:
         """Safely update broadcast status with retry."""
         attempts = 0
@@ -1247,6 +1241,8 @@ class EmailBroadcastService:
                     broadcast.sent_count = sent_count
                     broadcast.failed_count = failed_count
                     broadcast.status = status
+                    if retry_stats is not None:
+                        broadcast.email_retry_stats = retry_stats
 
                     if update_completed_at:
                         broadcast.completed_at = datetime.now(UTC)

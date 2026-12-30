@@ -165,6 +165,7 @@ class BroadcastResponse(BaseModel):
     media_caption: str | None = None
     total_count: int
     sent_count: int
+    email_retry_stats: dict[str, int] | None = None
     failed_count: int
     blocked_count: int = 0
     scheduled_at: datetime | None = None

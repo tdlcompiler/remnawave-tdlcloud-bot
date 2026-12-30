@@ -35,6 +35,23 @@ _CONNECTION_FAILURE_COOLDOWN_SECONDS = 30.0
 _SMTPUTF8_POLICY = email_policy.SMTPUTF8.clone(refold_source='none')
 
 
+class TemporarySMTPRefusal(Exception):
+    """The SMTP server explicitly declined this delivery before acceptance."""
+
+
+def _temporary_code(error: smtplib.SMTPException) -> int | None:
+    if isinstance(error, smtplib.SMTPRecipientsRefused):
+        # send_email always sends to a single envelope recipient.
+        if len(error.recipients) != 1:
+            return None
+        code = next(iter(error.recipients.values()))[0]
+    elif isinstance(error, smtplib.SMTPResponseException):
+        code = error.smtp_code
+    else:
+        return None
+    return code if 400 <= code < 500 else None
+
+
 class EmailService:
     """Service for sending emails via SMTP."""
 
@@ -222,12 +239,14 @@ class EmailService:
         unsubscribe_url: str | None = None,
         queue_on_failure: bool = True,
         retry_until: datetime | None = None,
+        raise_on_temporary: bool = False,
     ) -> bool:
         """
         Send an email.
 
         Args:
             to_email: Recipient email address
+            raise_on_temporary: Surface explicit 4xx refusals to the broadcast worker.
             subject: Email subject
             body_html: HTML body content
             body_text: Plain text body (optional, generated from HTML if not provided)
@@ -357,6 +376,7 @@ class EmailService:
                     attachment_part.add_header('Content-Disposition', 'attachment', filename=safe_filename)
                     msg.attach(attachment_part)
 
+            accepted = False
             try:
                 with self._get_smtp_connection() as smtp:
                     if needs_smtputf8:
@@ -372,24 +392,32 @@ class EmailService:
                         )
                     else:
                         smtp.sendmail(envelope_from, envelope_to, msg.as_string())
+                    accepted = True
             # Порядок веток задан иерархией smtplib: SMTPException наследуется
             # от OSError, поэтому широкий except OSError выше перехватывал бы и
             # отказ по одному адресу — и глушил бы почту всем на время остывания.
-            except (smtplib.SMTPConnectError, smtplib.SMTPServerDisconnected) as connection_error:
-                self._note_connection_failure(connection_error)
-                self._log_connection_failure(to_email, connection_error)
-                if queue_on_failure:
-                    self._queue_for_retry(
-                        to_email=to_email,
-                        subject=subject,
-                        body_html=body_html,
-                        body_text=body_text,
-                        attachments=attachments,
-                        unsubscribe_url=unsubscribe_url,
-                        retry_until=retry_until,
-                    )
-                return False
             except smtplib.SMTPException as smtp_error:
+                # A failed QUIT cannot undo acceptance of DATA.
+                if accepted:
+                    self._note_success()
+                    return True
+                # QUIT may mask an earlier timeout while unwinding sendmail.
+                if raise_on_temporary and smtp_error.__context__ is None and (code := _temporary_code(smtp_error)):
+                    raise TemporarySMTPRefusal(code) from smtp_error
+                if isinstance(smtp_error, (smtplib.SMTPConnectError, smtplib.SMTPServerDisconnected)):
+                    self._note_connection_failure(smtp_error)
+                    self._log_connection_failure(to_email, smtp_error)
+                    if queue_on_failure:
+                        self._queue_for_retry(
+                            to_email=to_email,
+                            subject=subject,
+                            body_html=body_html,
+                            body_text=body_text,
+                            attachments=attachments,
+                            unsubscribe_url=unsubscribe_url,
+                            retry_until=retry_until,
+                        )
+                    return False
                 # Сервер ответил отказом: отклонён адрес, не прошла авторизация,
                 # превышен лимит. Соединение при этом рабочее, и остывание не
                 # объявляется: следующему адресу письмо может уйти.
@@ -401,6 +429,9 @@ class EmailService:
                 )
                 return False
             except OSError as connection_error:
+                if accepted:
+                    self._note_success()
+                    return True
                 # Сеть: недоступный маршрут, таймаут, отказ в соединении, DNS.
                 self._note_connection_failure(connection_error)
                 self._log_connection_failure(to_email, connection_error)
@@ -420,6 +451,8 @@ class EmailService:
             logger.info('Email sent successfully to', to_email=to_email)
             return True
 
+        except TemporarySMTPRefusal:
+            raise
         except Exception as e:
             # Сюда попадает уже не работа сети, а ошибка сборки письма — такой
             # трейсбек нужен.

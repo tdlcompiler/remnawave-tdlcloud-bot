@@ -624,6 +624,20 @@ async def show_tariff_filter(callback: types.CallbackQuery, db_user: User, db: A
     await callback.answer()
 
 
+def _email_retry_summary(row: BroadcastHistory) -> str:
+    stats = getattr(row, 'email_retry_stats', None)
+    if not stats:
+        return ''
+    summary = f'\n📨 Повторов: {stats["attempts"]} · успешно: {stats["recovered"]} · ждут: {stats["pending"]}'
+    if stats['next_at']:
+        summary += ' · с ' + format_local_datetime(datetime.fromtimestamp(stats['next_at'], UTC), '%H:%M:%S')
+    if stats['exhausted']:
+        summary += f' · исчерпано: {stats["exhausted"]}'
+    if stats['skipped']:
+        summary += f' · исключено: {stats["skipped"]}'
+    return summary
+
+
 @admin_required
 @error_handler
 async def show_messages_history(callback: types.CallbackQuery, db_user: User, db: AsyncSession):
@@ -632,7 +646,7 @@ async def show_messages_history(callback: types.CallbackQuery, db_user: User, db
     if '_page_' in callback.data:
         page = int(callback.data.split('_page_')[1])
 
-    limit = 10
+    limit = 7
     offset = (page - 1) * limit
 
     stmt = select(BroadcastHistory).order_by(BroadcastHistory.created_at.desc()).offset(offset).limit(limit)
@@ -657,7 +671,9 @@ async def show_messages_history(callback: types.CallbackQuery, db_user: User, db
         text = texts.t('ADMIN_MESSAGES_UI_SHOW_MESSAGES_HISTORY_027').format(value1=page, value2=total_pages)
 
         for broadcast in broadcasts:
-            status_emoji = '✅' if broadcast.status == 'completed' else '❌' if broadcast.status == 'failed' else '⏳'
+            status_emoji = {'completed': '✅', 'failed': '❌', 'partial': '⚠️', 'cancelled': '⏹'}.get(
+                broadcast.status, '⏳'
+            )
             success_rate = (
                 round((broadcast.sent_count / broadcast.total_count * 100), 1) if broadcast.total_count > 0 else 0
             )
@@ -670,7 +686,9 @@ async def show_messages_history(callback: types.CallbackQuery, db_user: User, db
 
             import html
 
-            message_preview = html.escape(message_preview)
+            if broadcast.channel == 'email':
+                message_preview = f'#{broadcast.id} · {(broadcast.email_subject or "Email")[:90]}'
+            message_preview = html.escape(message_preview) + _email_retry_summary(broadcast)
 
             text += texts.t('ADMIN_MESSAGES_UI_SHOW_MESSAGES_HISTORY_029').format(
                 value1=status_emoji,
@@ -1133,7 +1151,7 @@ async def confirm_button_selection(callback: types.CallbackQuery, db_user: User,
                 text=texts.t('ADMIN_MESSAGES_UI_CONFIRM_BUTTON_SELECTION_076'),
                 callback_data='edit_buttons',
             ),
-        ]
+        ],
     ]
 
     if has_media:
@@ -2169,7 +2187,9 @@ def register_handlers(dp: Dispatcher):
 
     dp.callback_query.register(
         manage_schedule,
-        F.data.regexp(r'^bplan:(?:(?:list|view):[0-9]{1,10}|new:[a-f0-9]{32}|(?:time|body|subject|ask|cancel):[0-9]{1,10}:[0-9]{1,10})$'),
+        F.data.regexp(
+            r'^bplan:(?:(?:list|view):[0-9]{1,10}|new:[a-f0-9]{32}|(?:time|body|subject|ask|cancel):[0-9]{1,10}:[0-9]{1,10})$'
+        ),
     )
     dp.message.register(schedule_input, AdminStates.scheduling_broadcast, F.text, ~F.text.startswith('/'))
     dp.callback_query.register(show_messages_menu, F.data == 'admin_messages')

@@ -151,9 +151,15 @@ def _stored_audience(broadcast: BroadcastHistory) -> BroadcastAudience | None:
 def _serialize_broadcast(broadcast: BroadcastHistory) -> BroadcastResponse:
     """Serialize broadcast to response model."""
     blocked = broadcast.blocked_count or 0
+    retries = getattr(broadcast, 'email_retry_stats', None) or {}
     progress = 0.0
     if broadcast.total_count > 0:
-        progress = round((broadcast.sent_count + broadcast.failed_count + blocked) / broadcast.total_count * 100, 1)
+        progress = round(
+            (broadcast.sent_count + broadcast.failed_count + blocked + retries.get('skipped', 0))
+            / broadcast.total_count
+            * 100,
+            1,
+        )
 
     return BroadcastResponse(
         id=broadcast.id,
@@ -165,6 +171,7 @@ def _serialize_broadcast(broadcast: BroadcastHistory) -> BroadcastResponse:
         media_caption=broadcast.media_caption,
         total_count=broadcast.total_count,
         sent_count=broadcast.sent_count,
+        email_retry_stats=retries or None,
         failed_count=broadcast.failed_count,
         blocked_count=blocked,
         status=broadcast.status,

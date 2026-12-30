@@ -1509,7 +1509,7 @@ def get_broadcast_history_keyboard(page: int, total_pages: int, language: str = 
         [
             [
                 InlineKeyboardButton(
-                    text=_t(texts, 'ADMIN_HISTORY_REFRESH', '🔄 Обновить'), callback_data='admin_msg_history'
+                    text=_t(texts, 'ADMIN_HISTORY_REFRESH', '🔄 Обновить'), callback_data=f'admin_msg_history_page_{page}'
                 )
             ],
             [InlineKeyboardButton(text=texts.BACK, callback_data='admin_messages')],
