@@ -52,6 +52,13 @@ async def show_promocode_menu(callback: types.CallbackQuery, db_user: User, stat
     await callback.answer()
 
 
+DEVICE_ERRORS = {
+    'device_used': 'Промокод уже использован на одном из ваших устройств.',
+    'device_required': 'Сначала подключитесь к TDL Cloud через приложение и повторите активацию.',
+    'device_unavailable': 'Не удалось проверить устройства. Повторите попытку позже.',
+}
+
+
 async def activate_promocode_for_registration(
     db: AsyncSession, user_id: int, code: str, bot: Bot = None, *, subscription_id: int | None = None
 ) -> dict:
@@ -198,6 +205,7 @@ async def process_promocode(message: types.Message, db_user: User, state: FSMCon
             'inactive': texts.t('PROMOCODE_INACTIVE'),
             'not_yet_valid': texts.t('PROMOCODE_NOT_YET_VALID'),
             'used': texts.PROMOCODE_USED,
+            **DEVICE_ERRORS,
             'already_used_by_user': texts.PROMOCODE_USED,
             'user_not_found': texts.t('PROMOCODE_USER_NOT_FOUND'),
             'not_first_purchase': texts.t('PROMOCODE_NOT_FIRST_PURCHASE'),
@@ -270,7 +278,7 @@ async def handle_promo_subscription_select(
         if result.get('error') == 'not_found':
             promo_limiter.record_failed_attempt(callback.from_user.id)
             promo_limiter.cleanup()
-        error_text = texts.PROMOCODE_INVALID
+        error_text = DEVICE_ERRORS.get(result.get('error'), texts.PROMOCODE_INVALID)
         if result.get('error') == 'subscription_not_found':
             error_text = texts.t('PROMOCODE_SUBSCRIPTION_NOT_FOUND')
         if callback.message:

@@ -34,6 +34,7 @@ class Policy(BaseModel):
     model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
 
     mode: Literal['manual', 'watch', 'block'] = 'manual'
+    warn_before: bool = False
     threshold: int = Field(default=3, ge=2, le=50)
     interval: int = Field(default=60, ge=15, le=1440)
     warning_recipients: Literal['excess', 'first', 'all'] = 'all'
@@ -238,11 +239,24 @@ async def scan(db, policy, *, report=None, legacy_filter=''):
         ordered = sorted((users[i] for i in members), key=lambda u: (u.created_at, u.id))
         accounts = []
         rewards = []
+        trial_rank = 0
         for rank, u in enumerate(ordered, 1):
             reason = protection(u, staff, policy)
             if u.id in paid:
                 reason = reason or 'Есть оплаты'
             conflict_subs = {a.subscription_id for a in c.accounts if a.user_id == u.id}
+            # Expired trials count as history. Only a current, unpaid trial can be acted on.
+            counted = (
+                u.id not in paid
+                and u.id not in staff
+                and u.id not in policy.exempt
+                and not is_protected_from_blocking(u)
+                and not u.has_had_paid_subscription
+                and not any(not s.is_trial and s.status in ('active', 'limited', 'trial') for s in u.subscriptions)
+                and any(s.id in conflict_subs and s.is_trial for s in u.subscriptions)
+            )
+            if counted:
+                trial_rank += 1
             if not any(
                 s.id in conflict_subs
                 and s.is_trial
@@ -285,7 +299,14 @@ async def scan(db, policy, *, report=None, legacy_filter=''):
                     email=bool(u.email and u.email_verified),
                     status=u.status,
                     reason=reason,
-                    eligible=rank >= policy.threshold and not reason,
+                    trial_rank=trial_rank if counted else None,
+                    eligible=counted and trial_rank >= policy.threshold and not reason,
+                    warn_due=policy.warn_before
+                    and policy.mode == 'block'
+                    and policy.threshold > 2
+                    and counted
+                    and trial_rank == policy.threshold - 1
+                    and not reason,
                     linked=linked,
                     inviter=u.referred_by_id,
                     codes=codes[u.id],
@@ -310,7 +331,8 @@ async def scan(db, policy, *, report=None, legacy_filter=''):
             if s.is_trial and s.end_date and any(x.subscription_id == s.id for x in c.accounts)
         )
         key = group_id(c.hwid)
-        marker = group_id(repr((trials, trial_subs, rewards, repeated)))
+        warnings = [a['id'] for a in accounts if a['warn_due']]
+        marker = group_id(repr((trials, trial_subs, rewards, repeated)) + (repr(warnings) if warnings else ''))
         groups.append(
             dict(
                 key=key,
@@ -322,6 +344,7 @@ async def scan(db, policy, *, report=None, legacy_filter=''):
                 amount=sum(r['amount'] for r in rewards),
                 repeated=repeated,
                 trials=trials,
+                warnings=warnings,
                 marker=marker,
                 reviewed=reviews.get(key) == marker,
             )
@@ -334,7 +357,7 @@ def matches(g, category='queue'):
         return True
     if g['reviewed']:
         return category == 'done'
-    flags = {'trial': g['trials'], 'referral': g['rewards'], 'promo': g['repeated']}
+    flags = {'trial': g['trials'] or g.get('warnings'), 'referral': g['rewards'], 'promo': g['repeated']}
     return any(flags.values()) if category == 'queue' else bool(flags.get(category))
 
 
@@ -355,6 +378,11 @@ def contacts(groups, p, blocked=None):
             if tg or email:
                 result[uid] = (tg, email)
     return result
+
+
+def early_warnings(groups, p, excluded):
+    ids = {uid for g in groups for uid in g['warnings']} - excluded
+    return contacts(groups, p.model_copy(update={'recipients': 'excess'}), ids)
 
 
 async def send_telegram(bot, telegram_id, message):
@@ -403,6 +431,7 @@ async def deliver(db, bot, p, targets, blocked):
 async def plan(db, req):
     row = await state(db)
     handled = set(row.runtime.get('handled', []))
+    warned = set(row.runtime.get('warned', []))
     if row.version != req.version:
         raise GuardError('Настройки изменились. Обновите страницу.')
     p = Policy(**row.policy)
@@ -488,8 +517,13 @@ async def plan(db, req):
         else:
             blocked -= handled
             text = f'Включить автоблокировку с аккаунта №{p.threshold}? На ближайшей проверке под блокировку попадают {len(blocked)} аккаунтов.'
-        groups = [g for g in groups if any(a['id'] in blocked for a in g['accounts'])]
-        targets = contacts(groups, p, blocked)
+        early = early_warnings(groups, p, blocked | handled | warned) if req.kind == 'save' else {}
+        if early:
+            text += f'\nОтдельное предупреждение до порога · {len(early)} акк.'
+        affected = [g for g in groups if any(a['id'] in blocked for a in g['accounts'])]
+        targets = contacts(affected, p, blocked) | early
+        affected_keys = {g['key'] for g in affected}
+        groups = [g for g in groups if g['key'] in affected_keys or set(g['warnings']).intersection(early)]
     text += f'\nПолучателей: {len(targets)} · Telegram: {sum(t for t, _ in targets.values())} · Email: {sum(e for _, e in targets.values())}'
     if targets:
         if any(email for _, email in targets.values()):
@@ -671,6 +705,9 @@ async def run_due(db, bot):
     if row.version != version:
         return
     candidates = {a['id'] for g in groups for a in g['accounts'] if a['eligible']} - set(row.runtime.get('handled', []))
+    early = early_warnings(
+        groups, p, candidates | set(row.runtime.get('handled', [])) | set(row.runtime.get('warned', []))
+    )
     markers = {g['key'] + ':' + g['marker'] for g in groups}
     new = markers - set(row.runtime.get('seen', []))
     row.runtime = {**row.runtime, 'seen': sorted(markers), 'last_scan': datetime.now(UTC).isoformat()}
@@ -681,13 +718,25 @@ async def run_due(db, bot):
             if await block_one(db, uid, actor, p, version):
                 blocked.add(uid)
     text = f'HWID · групп: {len(groups)}, новых или изменённых: {len(new)}, с начислениями: {sum(bool(g["rewards"]) for g in groups)}, кандидатов: {len(candidates)}, блокировок: {len(blocked)}'
+    if early:
+        row = await state(db, True)
+        if row.version != version:
+            return
+        already = set(row.runtime.get('warned', [])) | await paid_users(db, list(early))
+        early = {uid: v for uid, v in early.items() if uid not in already and uid != actor}
+        # Claim before sending, so repeated scans cannot notify the same account twice.
+        row.runtime = {**row.runtime, 'warned': sorted(set(row.runtime.get('warned', [])) | set(early))}
+        await db.commit()
+        text += f' · предупреждений: {len(early)} · ' + await deliver(db, bot, p, early, set())
     if blocked:
         affected = [g for g in groups if any(a['id'] in blocked for a in g['accounts'])]
-        text += ' · ' + await deliver(db, bot, p, contacts(affected, p, blocked), blocked)
+        text += ' · ' + await deliver(
+            db, bot, p, {uid: v for uid, v in contacts(affected, p, blocked).items() if uid not in early}, blocked
+        )
     row = await state(db, True)
     record(row, text)
     await db.commit()
-    if p.alerts and (new or blocked):
+    if p.alerts and (new or blocked or early):
         for g in groups:
             if len(text) > 1200:
                 break

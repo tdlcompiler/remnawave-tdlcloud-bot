@@ -289,6 +289,12 @@ async def show_promocode_management(callback: types.CallbackQuery, db_user: User
                 callback_data=f'promo_toggle_{promo.id}',
             ),
         ],
+        [
+            types.InlineKeyboardButton(
+                text=('🟢' if promo.one_per_hwid else '⚪') + ' Одна активация на HWID',
+                callback_data=f'promo_device_{int(not promo.one_per_hwid)}_{promo.id}',
+            )
+        ],
         [types.InlineKeyboardButton(text=first_purchase_btn_text, callback_data=f'promo_toggle_first_{promo.id}')],
         [
             types.InlineKeyboardButton(
@@ -1210,6 +1216,24 @@ async def toggle_promocode_status(callback: types.CallbackQuery, db_user: User, 
 
 @admin_required
 @error_handler
+async def set_device_limit(callback: types.CallbackQuery, db_user: User, db: AsyncSession):
+    _, _, enabled, promo_id = callback.data.split('_')
+    promo = await get_promocode_by_id(db, int(promo_id))
+    if not promo:
+        await callback.answer(get_texts(db_user.language).t('ADMIN_PROMOCODE_UI_062'), show_alert=True)
+        return
+    await update_promocode(db, promo, one_per_hwid=enabled == '1')
+    await callback.answer(
+        'Новые активации требуют подключения. Учитываются все устройства аккаунта.'
+        if enabled == '1'
+        else 'Проверка устройств выключена',
+        show_alert=True,
+    )
+    await show_promocode_management(callback, db_user, db)
+
+
+@admin_required
+@error_handler
 async def toggle_promocode_first_purchase(callback: types.CallbackQuery, db_user: User, db: AsyncSession):
     """Переключает режим 'только для первой покупки'."""
     promo_id = int(callback.data.split('_')[-1])
@@ -1401,6 +1425,7 @@ def register_handlers(dp: Dispatcher):
     dp.callback_query.register(process_promo_group_selection, F.data.startswith('promo_select_group_'))
 
     dp.callback_query.register(show_promocode_management, F.data.startswith('promo_manage_'))
+    dp.callback_query.register(set_device_limit, F.data.regexp(r'^promo_device_[01]_[0-9]+$'))
     dp.callback_query.register(toggle_promocode_first_purchase, F.data.startswith('promo_toggle_first_'))
     dp.callback_query.register(toggle_promocode_status, F.data.startswith('promo_toggle_'))
     dp.callback_query.register(show_promocode_stats, F.data.startswith('promo_stats_'))

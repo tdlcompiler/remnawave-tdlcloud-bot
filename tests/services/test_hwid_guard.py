@@ -307,3 +307,48 @@ async def test_legacy_rewards_and_recipient_scope(db):
             await guard.preview(db, 5, req)
     preview = await guard.preview(db, 5, guard.Request(kind='warn', version=0, selection=[key]))
     assert set(preview['ids']) == {1, 2, 3}
+
+
+async def test_trial_preset_warns_second_once_blocks_third_only(db, monkeypatch):
+    from app.cabinet.services.email_service import email_service
+    from app.handlers.admin.hwid_guard import controls
+
+    mail = Mock(return_value=True)
+    monkeypatch.setattr(email_service, 'send_email', mail)
+    cb = AsyncMock()
+    cb.data = 'hg:preset'
+    admin = await db.get(User, 5)
+    await controls.__wrapped__.__wrapped__(cb, admin, AsyncMock(), db)
+    markup = cb.message.edit_text.await_args.kwargs['reply_markup']
+    UserService.block_user.assert_not_awaited()
+    cb.data = markup.inline_keyboard[0][0].callback_data
+    await db.refresh(admin)
+    await controls.__wrapped__.__wrapped__(cb, admin, AsyncMock(), db)
+    policy = (await guard.overview(db))['policy']
+    assert policy.warn_before and policy.mode == 'block' and policy.channel == 'both'
+    monkeypatch.setattr(guard.settings.__class__, 'get_admin_ids', lambda self: [])
+    for _ in range(2):
+        await guard.run_due(db, cb.bot)
+        row = await guard.state(db)
+        row.runtime = {**row.runtime, 'next': 0}
+        await db.commit()
+    assert row.runtime['warned'] == [2]
+    assert row.runtime['handled'] == [3]
+    assert UserService.block_user.await_count == 1 and UserService.block_user.await_args.args[1] == 3
+    assert cb.bot.send_message.await_count == 1 and cb.bot.send_message.await_args.args[0] == 1002
+    assert mail.call_count == 1
+    assert (await db.get(ReferralEarning, 11)).reversed_at is None
+
+
+async def test_paid_user_does_not_raise_trial_rank_and_expired_counts(db):
+    (await db.get(Subscription, 1)).status = 'expired'
+    db.add(
+        Transaction(id=12, user_id=2, type='deposit', amount_kopeks=12000, is_completed=True, payment_method='yookassa')
+    )
+    await db.commit()
+    p = guard.Policy(mode='block', warn_before=True)
+    (g,) = await guard.scan(db, p)
+    assert [a['trial_rank'] for a in g['accounts']] == [1, None, 2, None]
+    assert g['trials'] == [] and g['warnings'] == [3]
+    assert guard.matches(g, 'trial')
+    assert not (await guard.scan(db, p.model_copy(update={'threshold': 2})))[0]['warnings']

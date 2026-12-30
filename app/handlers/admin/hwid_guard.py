@@ -20,6 +20,7 @@ OPTIONS = {
     'channel': {'telegram': 'Telegram', 'email': 'Почта', 'both': 'Оба канала', 'fallback': 'Telegram или почта'},
     'warning_recipients': SCOPE,
     'recipients': {**SCOPE, 'excess': 'Заблокированные', 'none': 'Никто'},
+    'warn_before': {'yes': 'Да', 'no': 'Нет'},
     'alerts': {'yes': 'Да', 'no': 'Нет'},
 }
 LABELS = {
@@ -27,6 +28,7 @@ LABELS = {
     'channel': 'Каналы',
     'recipients': 'При блокировке',
     'warning_recipients': 'Предупреждения',
+    'warn_before': 'Предупредить за один триал до порога',
     'alerts': 'Оповещать админов',
     'threshold': 'С какого аккаунта (2–50)',
     'interval': 'Период, минут (15–1440)',
@@ -54,16 +56,16 @@ def home(data):
     lines = [
         '🛡 Проверка аккаунтов · HWID',
         '',
-        f'С {p.threshold}-го аккаунта по дате регистрации. Учитываются разные пользователи, а не число подписок.',
+        f'С {p.threshold}-го аккаунта с триалом на устройстве по дате регистрации. Учитываются и истёкшие триалы. Плативших не считаем.',
         'Под блокировку попадают только активные триалы без оплаты. Администраторы и исключения защищены. Отмена начислений только вручную.',
         'Наблюдение сообщает о новых совпадениях администраторам. Почта используется только после подтверждения адреса.',
         '',
         f'Исключения: {", ".join(map(str, p.exempt))[:250] or "нет"}',
     ]
-    rows = []
+    rows = [[btn('🛡 Триалы · 2-й предупредить, с 3-го блокировать', 'preset')]]
     for field, items in OPTIONS.items():
         key = getattr(p, field)
-        if field == 'alerts':
+        if field in ('alerts', 'warn_before'):
             key = 'yes' if key else 'no'
         rows.append([btn(f'{LABELS[field]} · {items[key]}', f'select:{field}')])
     rows.extend(
@@ -112,6 +114,8 @@ def page_view(groups, offset, category='queue'):
             labels.append(f'{g["amount"] / 100:.2f} ₽')
         if g['trials']:
             labels.append(f'Триал ×{len(g["trials"])}')
+        if g.get('warnings'):
+            labels.append('Предупреждение')
         if g['repeated']:
             labels.append('Промокод')
         rows.append(
@@ -155,7 +159,9 @@ def detail(g, offset, category='queue', page=0):
             if a['source'] and not g['reviewed']:
                 rows.append([btn(f'Проверить отмену начисления №{uid}', f'reverse:{key}:{uid}')])
             continue
-        reason = a['reason'] or ('Кандидат' if a['eligible'] else 'До порога')
+        reason = a['reason'] or (
+            'Кандидат' if a['eligible'] else 'Предупреждение' if a.get('warn_due') else 'До порога'
+        )
         lines.append(f'\n{a["rank"]}. #{uid} {a["name"]} · {a["created"][:10]} · {reason}')
         if a['inviter']:
             lines.append(f'Пригласил #{a["inviter"]}' + (' 🔗 тот же HWID' if a['linked'] else ''))
@@ -236,6 +242,18 @@ async def controls(callback: types.CallbackQuery, db_user: User, state: FSMConte
         elif action == 'log':
             text = 'Журнал HWID · UTC\n' + '\n'.join(f'{e["at"][:16]} · {e["text"]}' for e in data['events'][:14])
             rows = [BACK]
+        elif action == 'preset':
+            updated = p.model_copy(
+                update=dict(
+                    mode='block', threshold=3, warn_before=True, recipients='excess', channel='both', alerts=True
+                )
+            )
+            text, rows = await confirmation(db, actor, guard.Request(kind='save', version=version, policy=updated))
+            text = (
+                '2-й триал · предупредить один раз. С 3-го · блокировать. Telegram и почта, уведомлять админов.\n'
+                + text
+            )
+            mode = 'HTML'
         elif action == 'select':
             field = parts[0]
             text = LABELS[field] + '\nСохранение потребует подтверждения.'
@@ -244,7 +262,9 @@ async def controls(callback: types.CallbackQuery, db_user: User, state: FSMConte
             field, value, rev = parts
             if value not in OPTIONS[field]:
                 raise guard.GuardError('Недопустимый вариант')
-            updated = guard.Policy(**{**p.model_dump(), field: value == 'yes' if field == 'alerts' else value})
+            updated = guard.Policy(
+                **{**p.model_dump(), field: value == 'yes' if field in ('alerts', 'warn_before') else value}
+            )
             text, rows = await confirmation(db, actor, guard.Request(kind='save', version=int(rev), policy=updated))
             text = LABELS[field] + ' · ' + OPTIONS[field][value] + '\n' + text
         elif action == 'input':

@@ -66,3 +66,14 @@ async def test_traffic_is_updatable(monkeypatch):
         assert updated.traffic_gb == 100
         stored = await db.get(PromoCode, created.id)
         assert stored.traffic_gb == 100
+
+
+@pytest.mark.asyncio
+async def test_device_limit_roundtrip(monkeypatch):
+    async with memory_session(monkeypatch, TABLES) as db:
+        created = await create_promocode_endpoint(_create(one_per_hwid=True), admin=_admin(), db=db)
+        assert created.one_per_hwid
+        updated = await update_promocode_endpoint(
+            created.id, PromoCodeUpdateRequest(one_per_hwid=False), admin=_admin(), db=db
+        )
+        assert not updated.one_per_hwid

@@ -63,9 +63,11 @@ async def create_promocode(
     valid_until: datetime | None = None,
     created_by: int | None = None,
     promo_group_id: int | None = None,
+    one_per_hwid: bool = False,
 ) -> PromoCode:
     promocode = PromoCode(
         code=code.upper(),
+        one_per_hwid=one_per_hwid,
         type=type.value,
         balance_bonus_kopeks=balance_bonus_kopeks,
         subscription_days=subscription_days,

@@ -147,6 +147,7 @@ class PromoCodeService:
                     'tariff_id',
                     'promo_group_id',
                     'first_purchase_only',
+                    'one_per_hwid',
                 )
             )
             traffic_context = None
@@ -171,6 +172,18 @@ class PromoCodeService:
 
                     traffic_context = await prepare_traffic_purchase(db, target)
 
+            keys = set()
+            if getattr(promocode, 'one_per_hwid', False) is True:
+                from app.services.promo_devices import device_keys
+
+                try:
+                    keys = await device_keys(db, user_id, promocode.id)
+                except Exception as exc:
+                    logger.warning('Promo device check unavailable', user_id=user_id, reason=type(exc).__name__)
+                    return {'success': False, 'error': 'device_unavailable'}
+                if not keys:
+                    return {'success': False, 'error': 'device_required'}
+
             # Consistent User → PromoCode lock order, including non-traffic
             # codes, prevents a concurrent balance code from inverting the
             # accounting preflight's User lock while claiming the same promo.
@@ -192,6 +205,7 @@ class PromoCodeService:
                     'tariff_id',
                     'promo_group_id',
                     'first_purchase_only',
+                    'one_per_hwid',
                 )
             )
             if fresh_terms != promo_terms:
@@ -212,10 +226,30 @@ class PromoCodeService:
                 return {'success': False, 'error': 'daily_limit'}
             balance_before_kopeks = user.balance_kopeks
 
+            if keys:
+                from app.database.models import PromoDeviceClaim
+
+                # The promo row is locked until the usage and all devices commit together.
+                duplicate = await db.scalar(
+                    select(PromoDeviceClaim.fingerprint)
+                    .where(
+                        PromoDeviceClaim.promocode_id == promocode.id,
+                        PromoDeviceClaim.fingerprint.in_(keys),
+                    )
+                    .limit(1)
+                )
+                if duplicate is not None:
+                    return {'success': False, 'error': 'device_used'}
+
             # Резервируем запись использования ДО применения эффектов (защита от race condition)
             promo_use = await create_promocode_use(db, promocode.id, user_id)
             if promo_use is None:
                 return {'success': False, 'error': 'already_used_by_user'}
+            if keys:
+                db.add_all(
+                    [PromoDeviceClaim(promocode_id=promocode.id, fingerprint=key, use_id=promo_use.id) for key in keys]
+                )
+                await db.flush()
             promo_use_id = promo_use.id
             promocode_id = promocode.id
 
@@ -265,6 +299,8 @@ class PromoCodeService:
                     # Trial creation committed the reservation and counter before
                     # provisioning. Commit its staged deletion together with an
                     # exact compensation, preserving other users' claimed slots.
+                    if keys:
+                        await db.execute(sql_delete(PromoDeviceClaim).where(PromoDeviceClaim.use_id == promo_use_id))
                     released = await db.execute(
                         sql_delete(PromoCodeUse).where(
                             PromoCodeUse.id == promo_use_id,
@@ -643,6 +679,10 @@ class PromoCodeService:
             if target_sub is None:
                 target_sub = await self._pick_target_subscription(db, user, promocode, subscription_id)
 
+            if traffic_context is not None and target_sub.traffic_limit_gb == 0:
+                # A limited subscription changed after preflight. Never consume a
+                # usage slot or device reservation for a partial grant.
+                raise ValueError('traffic_limit_changed')
             if target_sub.traffic_limit_gb == 0:
                 # Subscription.add_traffic на безлимите ничего не делает. Молча
                 # дописать «пополнен на N ГБ» значит соврать: код сгорит, а
@@ -950,6 +990,13 @@ class PromoCodeService:
 
             # 2. Откатываем использование промокода (если нашли запись)
             if promocode and promo_use:
+                from sqlalchemy import delete as sql_delete
+
+                from app.database.models import PromoDeviceClaim
+
+                # Explicit cancellation releases the slot. Deleting a user alone
+                # only detaches the use, so a fresh account cannot redeem it again.
+                await db.execute(sql_delete(PromoDeviceClaim).where(PromoDeviceClaim.use_id == promo_use.id))
                 await db.delete(promo_use)
                 if promocode.current_uses > 0:
                     promocode.current_uses -= 1

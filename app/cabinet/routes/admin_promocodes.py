@@ -54,6 +54,7 @@ class PromoCodeResponse(BaseModel):
     uses_left: int
     is_active: bool
     is_valid: bool
+    one_per_hwid: bool = False
     first_purchase_only: bool
     valid_from: datetime
     valid_until: datetime | None = None
@@ -97,6 +98,7 @@ class PromoCodeCreateRequest(BaseModel):
     valid_from: datetime | None = None
     valid_until: datetime | None = None
     is_active: bool = True
+    one_per_hwid: bool = False
     first_purchase_only: bool = False
     promo_group_id: int | None = None
     tariff_id: int | None = None
@@ -112,6 +114,7 @@ class PromoCodeUpdateRequest(BaseModel):
     valid_from: datetime | None = None
     valid_until: datetime | None = None
     is_active: bool | None = None
+    one_per_hwid: bool | None = None
     first_purchase_only: bool | None = None
     promo_group_id: int | None = None
     tariff_id: int | None = None
@@ -217,6 +220,7 @@ async def _serialize_promocode(db: AsyncSession, promocode: PromoCode) -> PromoC
         uses_left=promocode.uses_left,
         is_active=promocode.is_active,
         is_valid=promocode.is_valid,
+        one_per_hwid=promocode.one_per_hwid is True,
         first_purchase_only=promocode.first_purchase_only,
         valid_from=promocode.valid_from,
         valid_until=promocode.valid_until,
@@ -443,6 +447,7 @@ async def create_promocode_endpoint(
         subscription_days=payload.subscription_days,
         traffic_gb=payload.traffic_gb,
         max_uses=effective_max_uses,
+        one_per_hwid=payload.one_per_hwid,
         valid_until=normalized_valid_until,
         created_by=admin.id,
     )
@@ -514,6 +519,8 @@ async def update_promocode_endpoint(
     if payload.is_active is not None:
         updates['is_active'] = payload.is_active
 
+    if payload.one_per_hwid is not None:
+        updates['one_per_hwid'] = payload.one_per_hwid
     if payload.first_purchase_only is not None:
         updates['first_purchase_only'] = payload.first_purchase_only
 

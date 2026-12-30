@@ -3565,6 +3565,7 @@ class PromoCode(Base):
     valid_until = Column(AwareDateTime(), nullable=True)
 
     is_active = Column(Boolean, default=True)
+    one_per_hwid = Column(Boolean, nullable=False, default=False, server_default='0')
     first_purchase_only = Column(Boolean, default=False)  # Только для первой покупки
 
     tariff_id = Column(Integer, ForeignKey('tariffs.id', ondelete='SET NULL'), nullable=True, index=True)
@@ -3606,6 +3607,14 @@ class PromoCodeUse(Base):
 
     promocode = relationship('PromoCode', back_populates='uses')
     user = relationship('User')
+
+
+class PromoDeviceClaim(Base):
+    __tablename__ = 'promo_device_claims'
+
+    promocode_id = Column(Integer, ForeignKey('promocodes.id', ondelete='CASCADE'), primary_key=True)
+    fingerprint = Column(String(64), primary_key=True)
+    use_id = Column(Integer, ForeignKey('promocode_uses.id', ondelete='SET NULL'), nullable=True, index=True)
 
 
 class CouponStatus(StrEnum):
