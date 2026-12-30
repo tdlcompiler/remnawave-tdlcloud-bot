@@ -117,47 +117,8 @@ class MaintenanceService:
             logger.info('Уведомление успешно отправлено через AdminNotificationService')
             return
 
-        logger.info('Отправляем уведомление напрямую администраторам')
+        logger.debug('Уведомление о техработах не отправлено в канал')
 
-        cache_key = f'maintenance_notification_{alert_type}'
-        if await cache.get(cache_key):
-            return
-
-        admin_ids = settings.get_admin_ids()
-        if not admin_ids:
-            logger.warning('Список администраторов пуст')
-            return
-
-        emoji_map = {'error': '🚨', 'warning': '⚠️', 'success': '✅', 'info': 'ℹ️'}
-        emoji = emoji_map.get(alert_type, 'ℹ️')
-
-        success_count = 0
-        for admin_id in admin_ids:
-            try:
-                texts = get_texts(settings.DEFAULT_LANGUAGE)
-                try:
-                    from app.database.crud.user import get_user_by_telegram_id
-                    from app.database.database import AsyncSessionLocal
-
-                    async with AsyncSessionLocal() as db:
-                        admin = await get_user_by_telegram_id(db, admin_id)
-                        texts = get_texts(getattr(admin, 'language', None) or settings.DEFAULT_LANGUAGE)
-                except Exception:
-                    logger.debug('Не удалось определить язык администратора техработ')
-                body = message(texts) if callable(message) else message
-                formatted_message = texts.t('MAINT_ADMIN_DIRECT_WRAPPER').format(emoji=emoji, message=body)
-                await self._bot.send_message(chat_id=admin_id, text=formatted_message, parse_mode='HTML')
-                success_count += 1
-                await asyncio.sleep(0.1)
-
-            except Exception as e:
-                logger.error('Ошибка отправки уведомления админу', admin_id=admin_id, error=e)
-
-        if success_count > 0:
-            logger.info('Уведомление отправлено администраторам', success_count=success_count)
-            await cache.set(cache_key, True, expire=300)
-        else:
-            logger.error('Не удалось отправить уведомления ни одному администратору')
 
     async def enable_maintenance(self, reason: str | None = None, auto: bool = False) -> bool:
         try:

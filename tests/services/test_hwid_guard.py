@@ -192,7 +192,14 @@ async def test_never_block_paid_or_unknown(db):
 
 async def test_alerts_are_deduplicated_and_never_contact_users_in_watch_mode(db, monkeypatch):
     bot = AsyncMock()
-    monkeypatch.setattr(guard.settings, 'ADMIN_IDS', '99999')
+    from app.config import settings
+    from app.services.admin_notification_service import AdminNotificationService, NotificationCategory
+
+    monkeypatch.setattr(settings, 'ADMIN_IDS', '99999')
+    monkeypatch.setattr(settings, 'ADMIN_NOTIFICATIONS_CHAT_ID', '-10001234')
+    monkeypatch.setattr(settings, 'ADMIN_NOTIFICATIONS_ENABLED', True)
+    channel = AsyncMock(return_value=True)
+    monkeypatch.setattr(AdminNotificationService, '_send_message', channel)
     p = guard.Policy(mode='watch', alerts=True)
     req = guard.Request(kind='save', version=0, policy=p)
     await guard.confirm(db, bot, 5, (await guard.preview(db, 5, req))['token'])
@@ -201,8 +208,10 @@ async def test_alerts_are_deduplicated_and_never_contact_users_in_watch_mode(db,
     row.runtime = {**row.runtime, 'next': 0}
     await db.commit()
     await guard.run_due(db, bot)
-    bot.send_message.assert_awaited_once()
-    assert bot.send_message.await_args.args[0] == 99999
+    bot.send_message.assert_not_awaited()
+    channel.assert_awaited_once()
+    assert channel.await_args.kwargs['category'] == NotificationCategory.TRIALS
+    assert '#1' not in channel.await_args.args[0] and '12345678' not in channel.await_args.args[0]
     UserService.block_user.assert_not_awaited()
 
 
@@ -326,7 +335,7 @@ async def test_trial_preset_warns_second_once_blocks_third_only(db, monkeypatch)
     await controls.__wrapped__.__wrapped__(cb, admin, AsyncMock(), db)
     policy = (await guard.overview(db))['policy']
     assert policy.warn_before and policy.mode == 'block' and policy.channel == 'both'
-    monkeypatch.setattr(guard.settings.__class__, 'get_admin_ids', lambda self: [])
+    monkeypatch.setattr('app.config.settings.ADMIN_NOTIFICATIONS_CHAT_ID', None)
     for _ in range(2):
         await guard.run_due(db, cb.bot)
         row = await guard.state(db)

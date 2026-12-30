@@ -15,7 +15,6 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 
-from app.config import settings
 from app.database.database import AsyncSessionLocal
 from app.database.models import HwidGuardState, PromoCode, PromoCodeUse, ReferralEarning, Transaction, User, UserRole
 from app.services import hwid_notice
@@ -717,7 +716,8 @@ async def run_due(db, bot):
         for uid in sorted(candidates):
             if await block_one(db, uid, actor, p, version):
                 blocked.add(uid)
-    text = f'HWID · групп: {len(groups)}, новых или изменённых: {len(new)}, с начислениями: {sum(bool(g["rewards"]) for g in groups)}, кандидатов: {len(candidates)}, блокировок: {len(blocked)}'
+    text = (f'Новых или изменённых групп · {len(new)}\n'
+            f'Кандидатов на блокировку · {len(candidates)}. Заблокировано · {len(blocked)}')
     if early:
         row = await state(db, True)
         if row.version != version:
@@ -737,18 +737,18 @@ async def run_due(db, bot):
     record(row, text)
     await db.commit()
     if p.alerts and (new or blocked or early):
-        for g in groups:
-            if len(text) > 1200:
-                break
-            if any(key.startswith(g['key'] + ':') for key in new):
-                ids = ', '.join('#' + str(a['id']) for a in g['accounts'][:6])
-                amount = sum(r['amount'] for r in g['rewards'])
-                text += f'\n{g["device"]} · {ids}' + (f' · связь, {amount / 100:.2f} ₽' if g['rewards'] else '')
-        for tid in settings.get_admin_ids():
-            try:
-                await bot.send_message(tid, text + '\nRemnaWave → Конфликты HWID → Проверка аккаунтов', parse_mode=None)
-            except Exception:
-                logger.warning('HWID admin alert failed')
+        from app.services.admin_notification_service import AdminNotificationService, NotificationCategory
+
+        # No account lists, device identifiers or payment details in channel messages.
+        try:
+            notifier = AdminNotificationService(bot)
+            if notifier.resolve_recipient_role() == 'group':
+                await notifier.send_admin_notification(
+                    '<b>Проверка HWID</b>\n' + text + '\nRemnaWave → Конфликты HWID → Проверка аккаунтов',
+                    category=NotificationCategory.TRIALS,
+                )
+        except Exception:
+            logger.warning('HWID channel notification failed')
 
 
 async def run_guard(bot):

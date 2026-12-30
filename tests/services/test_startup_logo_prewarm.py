@@ -59,7 +59,7 @@ async def test_prewarm_skips_when_already_cached(monkeypatch):
 async def test_prewarm_no_target_chat_skips(monkeypatch):
     monkeypatch.setattr(mp, '_logo_file_id', None, raising=False)
     monkeypatch.setattr(mp, 'get_logo_media', lambda: object())
-    monkeypatch.setattr(settings, 'ADMIN_IDS', '')  # no admin fallback either
+    monkeypatch.setattr(settings, 'ADMIN_IDS', '99999')  # Never fall back to a DM.
     bot = MagicMock()
     bot.send_photo = AsyncMock()
 

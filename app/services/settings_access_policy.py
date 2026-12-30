@@ -7,7 +7,7 @@
 и логи, какие файлы отдаются наружу, каким прокси верить и кому открывать WebApp
 с подписанным initData. Запись в такой ключ превращает ограниченного админа во
 владельца сервера, поэтому её разрешаем только админам из окружения
-(ADMIN_IDS/ADMIN_EMAILS) и сообщаем о ней всем ADMIN_IDS.
+(ADMIN_IDS/ADMIN_EMAILS) и сообщаем о ней в служебный канал.
 """
 
 from __future__ import annotations
@@ -284,9 +284,8 @@ def _actor_label(actor: User | Any) -> str:
 
 
 async def notify_env_admins_about_critical_change(key: str, actor: User | Any, *, action: str) -> None:
-    """Сообщить всем ADMIN_IDS о смене критичной настройки (значение не раскрывается)."""
-    admin_ids = [admin_id for admin_id in (settings.get_admin_ids() or []) if admin_id > 0]
-    if not admin_ids or not getattr(settings, 'BOT_TOKEN', None):
+    """Сообщить в служебный канал о смене настройки без её значения."""
+    if not getattr(settings, 'BOT_TOKEN', None):
         return
 
     import html
@@ -309,13 +308,13 @@ async def notify_env_admins_about_critical_change(key: str, actor: User | Any, *
         logger.warning('Не удалось создать бота для уведомления о критичной настройке', key=key, error=str(error))
         return
     try:
-        for admin_id in admin_ids:
-            try:
-                await bot.send_message(admin_id, text, parse_mode='HTML')
-            except Exception as error:
-                logger.warning(
-                    'Не удалось уведомить админа о критичной настройке', key=key, admin_id=admin_id, error=str(error)
-                )
+        from app.services.admin_notification_service import AdminNotificationService
+
+        notifier = AdminNotificationService(bot)
+        if notifier.resolve_recipient_role() != 'group' or not await notifier.send_admin_notification(text):
+            logger.warning('Critical setting notification not delivered to admin channel', key=key)
+    except Exception as error:
+        logger.warning('Critical setting notification failed', key=key, error=str(error))
     finally:
         try:
             await bot.session.close()

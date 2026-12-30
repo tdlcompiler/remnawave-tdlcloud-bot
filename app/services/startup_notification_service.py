@@ -470,7 +470,7 @@ class StartupNotificationService:
         Без прогрева ~700КБ файл логотипа перезаливается на ПЕРВУЮ отправку каждой
         рассылки/уведомления (file_id кешируется только после первого успеха), что на
         медленном канале до Telegram подвешивает хвост цикла мониторинга. Шлём фото в
-        админ-чат (или в ЛС первого админа), ловим file_id и сразу удаляем сообщение.
+        админ-чат, ловим file_id и сразу удаляем сообщение.
         Полностью best-effort: на любой ошибке тихо выходим, старт не блокируем.
         """
         try:
@@ -484,7 +484,7 @@ class StartupNotificationService:
             if media is None or isinstance(media, str):
                 return media is not None
 
-            target = self.chat_id or next(iter(settings.get_admin_ids()), None)
+            target = self.chat_id
             if not target:
                 logger.debug('prewarm_logo: нет целевого чата (admin), пропуск')
                 return False
