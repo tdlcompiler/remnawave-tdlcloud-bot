@@ -20,6 +20,7 @@ from .admin_dpichecker import download_router as dpichecker_download_router, rou
 from .admin_email_queue import router as admin_email_queue_router
 from .admin_email_templates import router as admin_email_templates_router
 from .admin_grace_access import router as admin_grace_access_router
+from .admin_hwid import router as admin_hwid_router
 from .admin_info_pages import router as admin_info_pages_router
 from .admin_landings import router as admin_landings_router
 from .admin_legal_pages import router as admin_legal_pages_router
@@ -170,6 +171,7 @@ router.include_router(admin_payment_methods_router)
 router.include_router(admin_landings_router)
 router.include_router(admin_payments_router)
 router.include_router(admin_promo_offers_router)
+router.include_router(admin_hwid_router)
 router.include_router(admin_remnawave_router)
 router.include_router(admin_email_templates_router)
 router.include_router(admin_email_queue_router)

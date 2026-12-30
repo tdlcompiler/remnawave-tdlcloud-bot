@@ -121,6 +121,7 @@ class AdminStates(StatesGroup):
     waiting_for_broadcast_media = State()
     confirming_broadcast = State()
     scheduling_broadcast = State()
+    hwid_policy_input = State()
     waiting_for_hwid_direct_message = State()
     confirming_hwid_direct_message = State()
 

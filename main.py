@@ -205,6 +205,7 @@ async def main():
 
     web_app = None
     broadcast_scheduler = None
+    hwid_guard_task = None
     monitoring_task = None
     maintenance_task = None
     version_check_task = None
@@ -922,6 +923,9 @@ async def main():
 
         started_at = datetime.now(UTC)
         from app.services.broadcast_schedule import run_scheduler
+        from app.services.hwid_guard import run_guard
+
+        hwid_guard_task = asyncio.create_task(run_guard(bot), name='hwid-guard')
 
         broadcast_scheduler = asyncio.create_task(run_scheduler(), name='broadcast-scheduler')
 
@@ -1010,6 +1014,9 @@ async def main():
         raise
 
     finally:
+        if hwid_guard_task:
+            hwid_guard_task.cancel()
+            await asyncio.gather(hwid_guard_task, return_exceptions=True)
         if broadcast_scheduler:
             broadcast_scheduler.cancel()
             await asyncio.gather(broadcast_scheduler, return_exceptions=True)

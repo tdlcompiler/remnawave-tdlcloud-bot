@@ -1,0 +1,239 @@
+"""Telegram controls for HWID review and default notification texts."""
+
+from aiogram import types
+from aiogram.fsm.context import FSMContext
+from pydantic import ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.database.models import User
+from app.services import hwid_guard as guard
+from app.services.hwid_conflict_service import HwidConflictService
+from app.states import AdminStates
+from app.utils.decorators import admin_required, error_handler
+
+
+SCOPE = {'all': 'Все', 'first': 'Старший аккаунт', 'excess': 'Кандидаты'}
+OPTIONS = {
+    'mode': {'manual': 'Вручную', 'watch': 'Наблюдать', 'block': 'Автоблокировка'},
+    'channel': {'telegram': 'Telegram', 'email': 'Почта', 'both': 'Оба канала', 'fallback': 'Telegram или почта'},
+    'warning_recipients': SCOPE,
+    'recipients': {**SCOPE, 'excess': 'Заблокированные', 'none': 'Никто'},
+    'alerts': {'yes': 'Да', 'no': 'Нет'},
+}
+LABELS = {
+    'mode': 'Режим',
+    'channel': 'Каналы',
+    'recipients': 'При блокировке',
+    'warning_recipients': 'Предупреждения',
+    'alerts': 'Оповещать админов',
+    'threshold': 'С какого аккаунта (2–50)',
+    'interval': 'Период, минут (15–1440)',
+    'exempt': 'Исключения · ID через пробел или 0',
+    'subject': 'Тема письма',
+    'warning': 'Текст предупреждения',
+    'blocked': 'Текст блокировки',
+}
+
+
+def btn(label, action):
+    return types.InlineKeyboardButton(text=label, callback_data='hg:' + action)
+
+
+BACK = [btn('← Настройки', 'home')]
+
+
+def keyboard(rows):
+    return types.InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def home(data):
+    p = data['policy']
+    lines = [
+        '🛡 Проверка аккаунтов · HWID',
+        '',
+        f'С {p.threshold}-го аккаунта по дате регистрации. Учитываются разные пользователи, а не число подписок.',
+        'Под блокировку попадают только активные триалы без оплаты. Администраторы и исключения защищены. Отмена начислений только вручную.',
+        'Наблюдение сообщает о новых совпадениях администраторам. Почта используется только после подтверждения адреса.',
+        '',
+        f'Исключения: {", ".join(map(str, p.exempt))[:250] or "нет"}',
+    ]
+    rows = []
+    for field, items in OPTIONS.items():
+        key = getattr(p, field)
+        if field == 'alerts':
+            key = 'yes' if key else 'no'
+        rows.append([btn(f'{LABELS[field]} · {items[key]}', f'select:{field}')])
+    rows.extend(
+        [
+            [
+                btn(f'С №{p.threshold}', 'input:threshold'),
+                btn(f'{p.interval} мин', 'input:interval'),
+                btn('Исключения', 'input:exempt'),
+            ],
+            [btn('✍️ Предупреждение', 'input:warning'), btn('🔒 Блокировка', 'input:blocked')],
+            [btn('Тема письма', 'input:subject'), btn('Журнал', 'log')],
+            [btn('🔎 Проверить сейчас', 'scan'), btn('📨 Предпросмотр', 'warn')],
+            [types.InlineKeyboardButton(text='← Конфликты HWID', callback_data='admin_rw_hwid_conflicts')],
+        ]
+    )
+    return '\n'.join(lines), rows
+
+
+def page_view(groups, offset):
+    rows = [
+        [btn(f'{"🔗 " if g["linked"] else ""}{g["device"]} · аккаунтов {len(g["accounts"])}', f'case:{g["key"]}:0')]
+        for g in groups[offset : offset + 8]
+    ]
+    nav = []
+    if offset:
+        nav.append(btn('←', f'page:{offset - 8}'))
+    if len(groups) > offset + 8:
+        nav.append(btn('→', f'page:{offset + 8}'))
+    if nav:
+        rows.append(nav)
+    rows.append(BACK)
+    return (
+        f'Совпадений: {len(groups)} · 🔗 связь по приглашению\nКандидатов на блокировку: {len({a["id"] for g in groups for a in g["accounts"] if a["eligible"]})}',
+        rows,
+    )
+
+
+def detail(g, offset):
+    key = g['key']
+    lines = ['Устройство ' + g['device'], 'Сначала самые ранние регистрации. Суммы — действующие денежные начисления.']
+    rows = []
+    entries = g['accounts'] + g['rewards']
+    for a in entries[offset : offset + 5]:
+        uid = a['id']
+        if 'owner' in a:
+            lines.append(f'\nПлатёж #{a["source"]} · #{a["friend"]} → #{a["owner"]} · {a["amount"] / 100:.2f} ₽')
+            rows.append([btn(f'Проверить отмену начисления №{uid}', f'reverse:{key}:{uid}')])
+            continue
+        reason = a['reason'] or ('Кандидат' if a['eligible'] else 'До порога')
+        lines.append(f'\n{a["rank"]}. #{uid} {a["name"]} · {a["created"][:10]} · {reason}')
+        if a['inviter']:
+            lines.append(f'Пригласил #{a["inviter"]}' + (' 🔗 тот же HWID' if a['linked'] else ''))
+        lines.append(f'Начислено {a["earned"] / 100:.2f} ₽ · Промокоды: {", ".join(a["codes"])[:210] or "—"}')
+        buttons = []
+        if a['contact']:
+            buttons.append(btn(f'✉️ #{uid}', f'warn:{key}:{uid}'))
+        if a['eligible']:
+            buttons.append(btn(f'Блокировать #{uid}', f'block:{key}:{uid}'))
+        if buttons:
+            rows.append(buttons)
+    nav = []
+    if offset:
+        nav.append(btn('←', f'case:{key}:{offset - 5}'))
+    if len(entries) > offset + 5:
+        nav.append(btn('→', f'case:{key}:{offset + 5}'))
+    if nav:
+        rows.append(nav)
+    rows.extend([[btn('Предупредить группу', f'warn:{key}:0')], [btn('Все совпадения', 'page:0')], BACK])
+    return '\n'.join(lines), rows
+
+
+async def confirmation(db, actor, req):
+    result = await guard.preview(db, actor, req)
+    text = result['text']
+    if result['blocks']:
+        text += '\nID блокировки: ' + ', '.join(map(str, result['blocks']))[:200]
+    if req.kind == 'warn':
+        text += '\nID получателей: ' + ', '.join(map(str, result['ids']))[:360]
+    rows = [[btn('Подтвердить', 'ok:' + result['token']), btn('Отмена', 'home')]]
+    if req.kind == 'warn':
+        rows.append([btn('✍️ Изменить текст по умолчанию', 'input:warning')])
+    return text, rows
+
+
+@admin_required
+@error_handler
+async def controls(callback: types.CallbackQuery, db_user: User, state: FSMContext, db: AsyncSession):
+    actor = db_user.id
+    await callback.answer()
+    await state.clear()
+    legacy = callback.data.startswith('admin_rw_hwid_conflicts_notify:')
+    _, action, *parts = callback.data.split(':')
+    data = await guard.overview(db)
+    p = data['policy']
+    version = data['version']
+    try:
+        if legacy:
+            from app.handlers.admin.remnawave import _get_hwid_filter_label
+
+            req = guard.Request(kind='warn', version=version, legacy_filter=action)
+            text, rows = await confirmation(db, actor, req)
+            text = f'Фильтр: {_get_hwid_filter_label(action)} · все страницы\n' + text
+        elif action == 'ok':
+            text = await guard.confirm(db, callback.bot, actor, parts[0])
+            rows = [BACK]
+        elif action == 'log':
+            text = 'Журнал HWID · UTC\n' + '\n'.join(f'{e["at"][:16]} · {e["text"]}' for e in data['events'][:14])
+            rows = [BACK]
+        elif action == 'select':
+            field = parts[0]
+            text = LABELS[field] + '\nСохранение потребует подтверждения.'
+            rows = [[btn(label, f'set:{field}:{key}:{version}')] for key, label in OPTIONS[field].items()] + [BACK]
+        elif action == 'set':
+            field, value, rev = parts
+            if value not in OPTIONS[field]:
+                raise guard.GuardError('Недопустимый вариант')
+            updated = guard.Policy(**{**p.model_dump(), field: value == 'yes' if field == 'alerts' else value})
+            text, rows = await confirmation(db, actor, guard.Request(kind='save', version=int(rev), policy=updated))
+            text = LABELS[field] + ' · ' + OPTIONS[field][value] + '\n' + text
+        elif action == 'input':
+            field = parts[0]
+            if field not in LABELS or field in OPTIONS:
+                return
+            await state.set_state(AdminStates.hwid_policy_input)
+            await state.update_data(hg_field=field, hg_version=version)
+            previous = ', '.join(map(str, p.exempt)) if field == 'exempt' else str(getattr(p, field))
+            text = f'{LABELS[field]}\n\n{previous[:3200]}\n\nВведите новое значение обычным текстом.'
+            rows = [BACK]
+        elif action in ('page', 'scan', 'case'):
+            report = HwidConflictService.get_cached_report()
+            if action == 'scan' or not report:
+                report = await HwidConflictService().scan_conflicts(db)
+                HwidConflictService.set_cached_report(report)
+            groups = await guard.scan(db, p, report=report)
+            if action == 'case':
+                g = next((g for g in groups if g['key'] == parts[0]), None)
+                if not g:
+                    raise guard.GuardError('Для отчёта нужны минимум два разных распознанных аккаунта.')
+                text, rows = detail(g, int(parts[1]))
+            else:
+                text, rows = page_view(groups, int(parts[0]) if parts else 0)
+        elif action in ('warn', 'block', 'reverse'):
+            req = guard.Request(
+                kind=action, version=version, group=parts[0] if parts else '', target=int(parts[1]) if parts else 0
+            )
+            text, rows = await confirmation(db, actor, req)
+        else:
+            text, rows = home(data)
+    except guard.GuardError as exc:
+        text, rows = str(exc), [BACK]
+    await callback.message.edit_text(text, reply_markup=keyboard(rows), parse_mode=None, disable_web_page_preview=True)
+
+
+@admin_required
+@error_handler
+async def policy_input(message: types.Message, db_user: User, state: FSMContext, db: AsyncSession):
+    actor = db_user.id
+    inputs = await state.get_data()
+    field = inputs['hg_field']
+    data = await guard.overview(db)
+    try:
+        value = message.text.strip()
+        if field == 'exempt':
+            value = [] if value == '0' else [int(x) for x in value.replace(',', ' ').split()]
+        updated = guard.Policy(**{**data['policy'].model_dump(), field: value})
+        text, rows = await confirmation(
+            db, actor, guard.Request(kind='save', version=inputs['hg_version'], policy=updated)
+        )
+        text = f'{LABELS[field]} · {str(value)[: min(1500, 3900 - len(text))]}\n' + text
+    except guard.GuardError as exc:
+        text, rows = str(exc), [BACK]
+    except (ValidationError, ValueError):
+        await message.answer('Проверьте значение. Текст до 1500 символов, тема до 150.', reply_markup=keyboard([BACK]))
+        return
+    await state.clear()
+    await message.answer(text, reply_markup=keyboard(rows), parse_mode=None, disable_web_page_preview=True)

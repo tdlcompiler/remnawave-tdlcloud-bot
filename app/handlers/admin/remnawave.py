@@ -63,7 +63,6 @@ squad_create_data = {}
 MIGRATION_PAGE_SIZE = 8
 HWID_CONFLICTS_PREVIEW_LIMIT = 10
 HWID_CONFLICT_USERS_PREVIEW_LIMIT = 4
-HWID_NOTIFY_HWIDS_PREVIEW_LIMIT = 5
 HWID_CONFLICTS_PAGE_SIZE = 10
 
 HWID_CONFLICT_FILTERS: dict[str, dict[str, Any]] = {
@@ -385,7 +384,7 @@ def _build_hwid_conflicts_text(
         f'📱 Проверено устройств: <b>{report.scanned_devices}</b>',
         f'⚠️ Конфликтных HWID всего: <b>{report.duplicate_hwids}</b>',
         f'📋 Конфликтов по фильтру: <b>{len(visible_conflicts)}</b>',
-        f'📨 Telegram-аккаунтов для уведомления: <b>{visible_targets_count}</b>',
+        f'📨 Telegram-аккаунтов по фильтру: <b>{visible_targets_count}</b>',
         f'👥 Затронуто panel UUID: <b>{report.unique_panel_users_in_conflicts}</b>',
     ]
 
@@ -449,8 +448,7 @@ def _build_hwid_conflicts_text(
     if hidden_due_to_limit > 0:
         lines.extend([
             '',
-            f'<i>⚠️ Еще {hidden_due_to_limit} конфликтов не показано, '
-            f'так как сообщение достигло лимита Telegram.</i>',
+            f'<i>⚠️ Еще {hidden_due_to_limit} конфликтов не показано, так как сообщение достигло лимита Telegram.</i>',
         ])
 
     return '\n'.join(lines)
@@ -467,6 +465,7 @@ def _build_hwid_conflicts_keyboard(
     normalized_filter = _normalize_hwid_filter(filter_code)
     rows: list[list[types.InlineKeyboardButton]] = []
 
+    rows.append([types.InlineKeyboardButton(text='🛡 Проверка аккаунтов и настройки', callback_data='hg:home')])
     filter_buttons: list[types.InlineKeyboardButton] = []
     for filter_key in HWID_CONFLICT_FILTER_ORDER:
         label = HWID_CONFLICT_FILTERS[filter_key]['label']
@@ -494,11 +493,11 @@ def _build_hwid_conflicts_keyboard(
             ]
         )
 
-    if visible_targets_count > 0:
+    if visible_conflicts:
         rows.append(
             [
                 types.InlineKeyboardButton(
-                    text=f'📨 Разослать предупреждение ({visible_targets_count})',
+                    text='📨 Предпросмотр предупреждения',
                     callback_data=f'admin_rw_hwid_conflicts_notify:{normalized_filter}:{current_page}',
                 )
             ]
@@ -585,6 +584,11 @@ def _build_hwid_conflict_detail_keyboard(
     normalized_filter = _normalize_hwid_filter(filter_code)
     rows: list[list[types.InlineKeyboardButton]] = []
 
+    from app.services.hwid_guard import group_id
+
+    rows.append([
+        types.InlineKeyboardButton(text='🔎 Связи и начисления', callback_data=f'hg:case:{group_id(conflict.hwid)}:0')
+    ])
     for account_index, account in enumerate(conflict.accounts):
         if account.telegram_id is None:
             continue
@@ -661,30 +665,6 @@ def _build_hwid_direct_message_keyboard() -> types.InlineKeyboardMarkup:
         ]
     )
 
-
-def _build_hwid_warning_message(hwids: set[str], *, filter_code: str) -> str:
-    sorted_hwids = sorted(hwids)
-    preview_hwids = sorted_hwids[:HWID_NOTIFY_HWIDS_PREVIEW_LIMIT]
-    preview_line = ', '.join(f'<code>{html.escape(_short_hwid(hwid))}</code>' for hwid in preview_hwids)
-    hidden_hwids = len(sorted_hwids) - len(preview_hwids)
-    filter_label = _get_hwid_filter_label(filter_code)
-
-    lines = [
-        '⚠️ <b>Важное уведомление по Вашим подпискам</b>',
-        '',
-        f'Мы обнаружили конфликт HWID по фильтру: <b>{filter_label}</b>.',
-        'Пожалуйста, удалите с устройства лишнюю подписку и оставьте только одну активную.',
-        '',
-        f'🧬 Конфликтных устройств: <b>{len(sorted_hwids)}</b>',
-    ]
-
-    if preview_line:
-        lines.append(f'ID устройств: {preview_line}')
-    if hidden_hwids > 0:
-        lines.append(f'… и еще {hidden_hwids}')
-
-    lines.extend(['', 'Если нужна помощь, напишите в поддержку через меню бота (@tdlcloud).'])
-    return '\n'.join(lines)
 
 def _build_auto_sync_view(
     status: RemnaWaveAutoSyncStatus, language: str = 'ru'
@@ -1457,13 +1437,6 @@ def _parse_hwid_conflict_view_callback(data: str) -> tuple[str, int]:
     return 'all', 1
 
 
-def _parse_hwid_conflict_notify_callback(data: str) -> str:
-    parts = data.strip().split(':')
-    if len(parts) >= 2 and parts[0] == 'admin_rw_hwid_conflicts_notify':
-        return _normalize_hwid_filter(parts[1])
-    return 'all'
-
-
 def _parse_hwid_conflict_scan_callback(data: str) -> tuple[str, int]:
     parts = data.strip().split(':')
     if len(parts) >= 3 and parts[0] == 'admin_rw_hwid_conflicts_scan':
@@ -1511,7 +1484,10 @@ def _parse_hwid_conflict_message_callback(data: str) -> tuple[str, int, int, int
 
 def _build_hwid_conflict_fallback_keyboard() -> types.InlineKeyboardMarkup:
     return types.InlineKeyboardMarkup(
-        inline_keyboard=[[types.InlineKeyboardButton(text='⬅️ Назад', callback_data='admin_remnawave')]]
+        inline_keyboard=[
+            [types.InlineKeyboardButton(text='🛡 Настройки HWID', callback_data='hg:home')],
+            [types.InlineKeyboardButton(text='⬅️ Назад', callback_data='admin_remnawave')],
+        ]
     )
 
 
@@ -1636,113 +1612,6 @@ async def show_hwid_conflicts(callback: types.CallbackQuery, db_user: User, db: 
     text, keyboard, _visible_targets = _build_hwid_conflict_view(cached_report, filter_code=filter_code, page=page)
     await callback.message.edit_text(text, reply_markup=keyboard, parse_mode='HTML')
     await callback.answer()
-
-
-@admin_required
-@error_handler
-async def notify_hwid_conflicts(callback: types.CallbackQuery, db_user: User, db: AsyncSession):
-    filter_code = _parse_hwid_conflict_notify_callback(callback.data)
-    parts = callback.data.strip().split(':')
-    page = 1
-    if len(parts) >= 3:
-        try:
-            page = max(1, int(parts[2]))
-        except (TypeError, ValueError):
-            page = 1
-
-    report = _get_cached_hwid_conflict_report()
-    if report is None:
-        await callback.answer('Сначала выполните сканирование HWID', show_alert=True)
-        return
-
-    filtered_conflicts = _filter_conflicts(report.conflicts, filter_code)
-    visible_targets = _collect_hwid_notification_targets(filtered_conflicts, filter_code)
-
-    if not visible_targets:
-        text, keyboard, _ = _build_hwid_conflict_view(report, filter_code=filter_code, page=1)
-        await callback.message.edit_text(
-            text + '\n\nℹ️ Нет аккаунтов для рассылки уведомлений.',
-            reply_markup=keyboard,
-            parse_mode='HTML',
-        )
-        await callback.answer('Нет получателей')
-        return
-
-    await callback.message.edit_text(
-        '📨 Запускаю рассылку предупреждений по конфликтам HWID...\n\nПожалуйста, подождите.',
-        reply_markup=None,
-    )
-
-    total = len(visible_targets)
-    sent = 0
-    blocked = 0
-    failed = 0
-
-    for telegram_id, hwids in sorted(visible_targets.items()):
-        message_text = _build_hwid_warning_message(hwids, filter_code=filter_code)
-
-        try:
-            await callback.bot.send_message(
-                telegram_id,
-                message_text,
-                parse_mode='HTML',
-                disable_web_page_preview=True,
-            )
-            sent += 1
-        except TelegramRetryAfter as retry_error:
-            await asyncio.sleep(float(retry_error.retry_after))
-            try:
-                await callback.bot.send_message(
-                    telegram_id,
-                    message_text,
-                    parse_mode='HTML',
-                    disable_web_page_preview=True,
-                )
-                sent += 1
-            except TelegramForbiddenError:
-                blocked += 1
-            except TelegramBadRequest:
-                failed += 1
-            except Exception as send_error:
-                logger.warning(
-                    'Ошибка повторной отправки предупреждения о HWID конфликте',
-                    telegram_id=telegram_id,
-                    error=send_error,
-                )
-                failed += 1
-        except TelegramForbiddenError:
-            blocked += 1
-        except TelegramBadRequest:
-            failed += 1
-        except Exception as send_error:
-            logger.warning(
-                'Ошибка отправки предупреждения о HWID конфликте',
-                telegram_id=telegram_id,
-                error=send_error,
-            )
-            failed += 1
-
-        await asyncio.sleep(0.05)
-
-    result_lines = [
-        '📨 <b>Рассылка по конфликтам HWID завершена</b>',
-        '',
-        f'🔎 <b>Фильтр:</b> {_get_hwid_filter_label(filter_code)}',
-        f'👥 Получателей: <b>{total}</b>',
-        f'✅ Отправлено: <b>{sent}</b>',
-        f'🚫 Бот заблокирован: <b>{blocked}</b>',
-        f'❌ Ошибок: <b>{failed}</b>',
-        '',
-        f'⚠️ Текущих конфликтных HWID: <b>{len(filtered_conflicts)}</b>',
-    ]
-
-    text, keyboard, _ = _build_hwid_conflict_view(report, filter_code=filter_code, page=page)
-    await callback.message.edit_text(
-        '\n'.join(result_lines) + '\n\n' + text,
-        reply_markup=keyboard,
-        parse_mode='HTML',
-    )
-    await callback.answer('Рассылка завершена')
 
 
 @admin_required
@@ -1907,8 +1776,6 @@ async def confirm_hwid_direct_message(callback: types.CallbackQuery, db_user: Us
     filter_code = data.get('hwid_direct_filter') or 'all'
     page = int(data.get('hwid_direct_page') or 1)
     conflict_index = int(data.get('hwid_direct_conflict_index') or 0)
-    account_index = int(data.get('hwid_direct_account_index') or 0)
-
     if not telegram_id or not message_text:
         await callback.answer('Сообщение или получатель не найдены', show_alert=True)
         return
@@ -3988,12 +3855,16 @@ async def show_squads_management(callback: types.CallbackQuery, db_user: User, d
 
 
 def register_handlers(dp: Dispatcher):
+    from app.handlers.admin.hwid_guard import controls, policy_input
+
+    dp.callback_query.register(controls, F.data.startswith('hg:'))
+    dp.message.register(policy_input, AdminStates.hwid_policy_input, F.text, ~F.text.startswith('/'))
     dp.callback_query.register(show_remnawave_menu, F.data == 'admin_remnawave')
     dp.callback_query.register(show_hwid_conflicts, F.data == 'admin_rw_hwid_conflicts')
     dp.callback_query.register(show_hwid_conflicts, F.data.startswith('admin_rw_hwid_conflicts_view:'))
     dp.callback_query.register(show_hwid_conflicts, F.data.startswith('admin_rw_hwid_conflicts_scan:'))
     dp.callback_query.register(show_hwid_conflicts, F.data == 'admin_rw_hwid_conflicts_page_info')
-    dp.callback_query.register(notify_hwid_conflicts, F.data.startswith('admin_rw_hwid_conflicts_notify:'))
+    dp.callback_query.register(controls, F.data.startswith('admin_rw_hwid_conflicts_notify:'))
     dp.callback_query.register(show_hwid_conflict_detail, F.data.startswith('admin_rw_hwid_conflict_open:'))
     dp.callback_query.register(prompt_hwid_direct_message, F.data.startswith('admin_rw_hwid_conflict_message:'))
     dp.callback_query.register(confirm_hwid_direct_message, F.data == 'admin_rw_hwid_direct_send')

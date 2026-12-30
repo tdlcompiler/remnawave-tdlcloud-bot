@@ -1,0 +1,622 @@
+"""Shared HWID review. Scanning is read-only. Actions require a separate confirmation."""
+
+import asyncio
+import hashlib
+import html
+import secrets
+import time
+from collections import defaultdict
+from datetime import UTC, datetime
+from typing import Literal
+
+import structlog
+from aiogram.exceptions import TelegramRetryAfter
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import selectinload
+
+from app.config import settings
+from app.database.database import AsyncSessionLocal
+from app.database.models import HwidGuardState, PromoCode, PromoCodeUse, ReferralEarning, Transaction, User, UserRole
+from app.services.hwid_conflict_service import HwidConflictService
+from app.services.rbac_bootstrap_service import is_protected_from_blocking
+
+
+logger = structlog.get_logger(__name__)
+
+
+class GuardError(ValueError):
+    pass
+
+
+class Policy(BaseModel):
+    model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
+
+    mode: Literal['manual', 'watch', 'block'] = 'manual'
+    threshold: int = Field(default=3, ge=2, le=50)
+    interval: int = Field(default=60, ge=15, le=1440)
+    warning_recipients: Literal['excess', 'first', 'all'] = 'all'
+    recipients: Literal['excess', 'first', 'all', 'none'] = 'excess'
+    channel: Literal['telegram', 'email', 'both', 'fallback'] = 'fallback'
+    alerts: bool = True
+    exempt: list[int] = Field(default_factory=list, max_length=500)
+    subject: str = Field(default='Уведомление об использовании устройства', min_length=1, max_length=150)
+    warning: str = Field(
+        default='На одном устройстве обнаружено несколько аккаунтов. Пожалуйста, оставьте одну активную подписку. Если это ошибка, обратитесь в поддержку.',
+        min_length=1,
+        max_length=1500,
+    )
+    blocked: str = Field(
+        default='Ваш аккаунт заблокирован из-за использования нескольких аккаунтов на одном устройстве. Если это ошибка, обратитесь в поддержку.',
+        min_length=1,
+        max_length=1500,
+    )
+
+    @field_validator('subject')
+    @classmethod
+    def single_line(cls, v):
+        if any(ord(c) < 32 for c in v):
+            raise ValueError('Тема должна быть в одну строку')
+        return v
+
+    @field_validator('exempt')
+    @classmethod
+    def positive_ids(cls, v):
+        if any(i <= 0 for i in v):
+            raise ValueError('Нужны числовые ID аккаунтов')
+        return sorted(set(v))
+
+
+class Request(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    kind: Literal['save', 'warn', 'block', 'reverse']
+    version: int
+    policy: Policy | None = None
+    group: str = Field(default='', pattern=r'^(?:[a-f0-9]{16})?$')
+    target: int = Field(default=0, ge=0, le=2147483647)
+    legacy_filter: str = ''
+
+
+async def state(db, lock=False):
+    stmt = select(HwidGuardState).where(HwidGuardState.id == 1).execution_options(populate_existing=True)
+    if lock:
+        stmt = stmt.with_for_update()
+    row = await db.scalar(stmt)
+    if row is None:
+        row = HwidGuardState(id=1)
+        db.add(row)
+        try:
+            await db.commit()
+        except IntegrityError:
+            await db.rollback()
+        row = await db.scalar(stmt)
+    return row
+
+
+def record(row, text):
+    event = {'at': datetime.now(UTC).isoformat(), 'text': text}
+    row.runtime = {**row.runtime, 'events': [event, *row.runtime.get('events', [])][:60]}
+    logger.info('HWID review', event_text=text)
+
+
+async def overview(db):
+    row = await state(db)
+    return {
+        'version': row.version,
+        'policy': Policy(**row.policy),
+        'events': row.runtime.get('events', []),
+        'last_scan': row.runtime.get('last_scan'),
+    }
+
+
+def group_id(hwid):
+    return hashlib.sha256(hwid.encode()).hexdigest()[:16]
+
+
+async def paid_users(db, ids):
+    from app.database.crud.transaction import REAL_PAYMENT_METHODS
+    from app.database.models import TransactionType
+
+    return set(
+        await db.scalars(
+            select(Transaction.user_id)
+            .where(
+                Transaction.user_id.in_(ids),
+                Transaction.type.in_([TransactionType.DEPOSIT.value, TransactionType.SUBSCRIPTION_PAYMENT.value]),
+                Transaction.is_completed.is_(True),
+                Transaction.amount_kopeks != 0,
+                Transaction.payment_method.in_(REAL_PAYMENT_METHODS),
+            )
+            .distinct()
+        )
+    )
+
+
+def protection(u, staff, policy):
+    if u.id in policy.exempt:
+        return 'Исключение'
+    if u.id in staff or is_protected_from_blocking(u):
+        return 'Администратор'
+    if u.status != 'active':
+        return 'Неактивен'
+    if u.has_had_paid_subscription or any(
+        not s.is_trial and s.status in ('active', 'limited', 'trial') for s in u.subscriptions
+    ):
+        return 'Платная подписка'
+    if not any(
+        s.is_trial and s.status in ('active', 'trial') and s.end_date and s.end_date > datetime.now(UTC)
+        for s in u.subscriptions
+    ):
+        return 'Нет активного триала'
+    return ''
+
+
+async def scan(db, policy, *, report=None, legacy_filter=''):
+    if report is None:
+        report = await HwidConflictService().scan_conflicts(db)
+    conflicts = report.conflicts
+    if legacy_filter:
+        from app.handlers.admin.remnawave import HWID_CONFLICT_FILTERS, _filter_conflicts
+
+        if legacy_filter not in HWID_CONFLICT_FILTERS:
+            raise GuardError('Неизвестный фильтр')
+        conflicts = _filter_conflicts(conflicts, legacy_filter)
+    ids = {a.user_id for c in conflicts for a in c.accounts if a.user_id}
+    if not ids:
+        return []
+    users = {
+        u.id: u
+        for u in await db.scalars(
+            select(User)
+            .where(User.id.in_(ids))
+            .options(selectinload(User.subscriptions))
+            .execution_options(populate_existing=True)
+        )
+    }
+    staff = set(
+        await db.scalars(select(UserRole.user_id).where(UserRole.user_id.in_(ids), UserRole.is_active.is_(True)))
+    )
+    paid = await paid_users(db, ids)
+    codes = defaultdict(list)
+    for uid, code in await db.execute(
+        select(PromoCodeUse.user_id, PromoCode.code)
+        .join(PromoCode, PromoCode.id == PromoCodeUse.promocode_id)
+        .where(PromoCodeUse.user_id.in_(ids))
+        .order_by(PromoCodeUse.id.desc())
+    ):
+        codes[uid].append(code)
+    earnings = defaultdict(list)
+    for e in await db.scalars(
+        select(ReferralEarning)
+        .where(
+            ReferralEarning.user_id.in_(ids),
+            ReferralEarning.reversed_at.is_(None),
+            ReferralEarning.amount_kopeks > 0,
+            ReferralEarning.reward_type == 'money',
+        )
+        .order_by(ReferralEarning.id)
+    ):
+        earnings[e.user_id].append(e)
+    groups = []
+    for c in conflicts:
+        members = {a.user_id for a in c.accounts if a.user_id in users}
+        if len(members) < 2:
+            continue
+        unknown = any(a.user_id not in members for a in c.accounts)
+        ordered = sorted((users[i] for i in members), key=lambda u: (u.created_at, u.id))
+        accounts = []
+        rewards = []
+        for rank, u in enumerate(ordered, 1):
+            reason = protection(u, staff, policy)
+            if u.id in paid:
+                reason = reason or 'Есть оплаты'
+            conflict_subs = {a.subscription_id for a in c.accounts if a.user_id == u.id}
+            if not any(
+                s.id in conflict_subs
+                and s.is_trial
+                and s.status in ('active', 'trial')
+                and s.end_date
+                and s.end_date > datetime.now(UTC)
+                for s in u.subscriptions
+            ):
+                reason = reason or 'Триал на другом устройстве'
+            if unknown:
+                reason = reason or 'Не все аккаунты распознаны'
+            linked = u.referred_by_id in members and u.referred_by_id != u.id
+            if linked:
+                for e in earnings[u.referred_by_id]:
+                    if (
+                        e.referral_id == u.id
+                        and e.source_transaction_id
+                        and e.reason in ('referral_first_topup', 'referral_commission_topup')
+                    ):
+                        rewards.append(
+                            {
+                                'id': e.id,
+                                'source': e.source_transaction_id,
+                                'amount': e.amount_kopeks,
+                                'owner': e.user_id,
+                                'friend': u.id,
+                            }
+                        )
+            match = True
+            if legacy_filter:
+                from app.handlers.admin.remnawave import _account_matches_filter
+
+                match = any(a.user_id == u.id and _account_matches_filter(a, legacy_filter) for a in c.accounts)
+            accounts.append(
+                dict(
+                    id=u.id,
+                    rank=rank,
+                    name=('@' + u.username if u.username else u.first_name or f'ID {u.id}')[:60],
+                    created=u.created_at.isoformat(),
+                    telegram=bool(u.telegram_id),
+                    email=bool(u.email and u.email_verified),
+                    status=u.status,
+                    reason=reason,
+                    eligible=rank >= policy.threshold and not reason,
+                    linked=linked,
+                    inviter=u.referred_by_id,
+                    codes=codes[u.id],
+                    earned=sum(e.amount_kopeks for e in earnings[u.id]),
+                    contact=match
+                    and u.status == 'active'
+                    and u.id not in policy.exempt
+                    and u.id not in staff
+                    and not is_protected_from_blocking(u),
+                )
+            )
+        groups.append(
+            dict(
+                key=group_id(c.hwid),
+                device='…' + c.hwid[-8:],
+                accounts=accounts,
+                rewards=rewards,
+                unknown=unknown,
+                linked=any(a['linked'] for a in accounts),
+            )
+        )
+    return sorted(groups, key=lambda g: (not g['linked'], -len(g['accounts']), g['key']))
+
+
+def contacts(groups, p, blocked=None):
+    """First account = oldest registration. One notification per user across devices."""
+    result = {}
+    for g in groups:
+        for a in g['accounts']:
+            uid = a['id']
+            if not a['contact'] or p.recipients == 'none':
+                continue
+            if p.recipients == 'first' and (g['unknown'] or a['rank'] != 1):
+                continue
+            if p.recipients == 'excess' and (uid not in blocked if blocked is not None else not a['eligible']):
+                continue
+            tg = a['telegram'] and p.channel != 'email'
+            email = a['email'] and (p.channel in ('both', 'email') or (p.channel == 'fallback' and not tg))
+            if tg or email:
+                result[uid] = (tg, email)
+    return result
+
+
+async def send_telegram(bot, telegram_id, message):
+    try:
+        await bot.send_message(telegram_id, message, parse_mode=None, disable_web_page_preview=True)
+    except TelegramRetryAfter as exc:
+        await asyncio.sleep(float(exc.retry_after))
+        await bot.send_message(telegram_id, message, parse_mode=None, disable_web_page_preview=True)
+
+
+async def deliver(db, bot, p, targets, blocked):
+    from app.cabinet.services.email_service import email_service
+
+    sent = failed = 0
+    for uid, (tg, email) in targets.items():
+        u = await db.get(User, uid, populate_existing=True)
+        if not u or (u.status != 'active' and uid not in blocked):
+            continue
+        message = p.blocked if uid in blocked else p.warning
+        if tg and u.telegram_id:
+            try:
+                await send_telegram(bot, u.telegram_id, message)
+                sent += 1
+                await asyncio.sleep(0.05)
+            except Exception:
+                failed += 1
+                logger.warning('HWID Telegram notice failed', user_id=uid)
+        if email and u.email and u.email_verified:
+            try:
+                ok = await asyncio.to_thread(
+                    email_service.send_email,
+                    to_email=u.email,
+                    subject=p.subject,
+                    body_html='<p>' + html.escape(message).replace('\n', '<br>') + '</p>',
+                    queue_on_failure=False,
+                )
+                sent += int(ok)
+                failed += int(not ok)
+            except Exception:
+                failed += 1
+                logger.warning('HWID email notice failed', user_id=uid)
+    return f'Отправлено сообщений: {sent}, ошибок: {failed}'
+
+
+async def plan(db, req):
+    row = await state(db)
+    handled = set(row.runtime.get('handled', []))
+    if row.version != req.version:
+        raise GuardError('Настройки изменились. Обновите страницу.')
+    p = Policy(**row.policy)
+    if req.legacy_filter and req.kind != 'warn':
+        raise GuardError('Фильтр доступен только для предупреждений')
+    if req.kind == 'save':
+        if not req.policy:
+            raise GuardError('Не указаны настройки')
+        p = req.policy
+        if p.mode != 'block':
+            return p, [], {}, 'Сохранить настройки? Автоблокировка выключена.', []
+    groups = await scan(db, p, legacy_filter=req.legacy_filter)
+    if req.group:
+        groups = [g for g in groups if g['key'] == req.group]
+    if req.kind != 'save' and not groups:
+        raise GuardError('Совпадение больше не найдено')
+    if req.kind == 'reverse':
+        reward = next((r for g in groups for r in g['rewards'] if r['id'] == req.target), None)
+        if reward and (
+            is_protected_from_blocking(await db.get(User, reward['owner']))
+            or await db.scalar(
+                select(UserRole.id).where(UserRole.user_id == reward['owner'], UserRole.is_active.is_(True))
+            )
+        ):
+            raise GuardError('Нельзя отменить начисление администратору')
+        if not req.group or not reward:
+            raise GuardError('Начисление недоступно')
+        await check_reward(db, reward)
+        return (
+            p,
+            groups,
+            {},
+            (
+                f'Отменить комиссию {reward["amount"] / 100:.2f} ₽ у #{reward["owner"]} за #{reward["friend"]} по платежу #{reward["source"]}? '
+                'Платёж не возвращается. Если баланса не хватит, возможна отмена заявки на вывод.'
+            ),
+            reward,
+        )
+    blocked = set()
+    if req.kind == 'warn':
+        if req.target:
+            if not req.group:
+                raise GuardError('Выберите группу')
+            targets = contacts(groups, p.model_copy(update={'recipients': 'all'}))
+            targets = {uid: v for uid, v in targets.items() if uid == req.target}
+        else:
+            targets = contacts(groups, p.model_copy(update={'recipients': p.warning_recipients}))
+        if not targets:
+            raise GuardError('Нет получателей. Проверьте фильтр, выбор аккаунтов и каналы.')
+        text = f'Отправить предупреждение #{req.target}?' if req.target else 'Отправить предупреждение?'
+    else:
+        blocked = {a['id'] for g in groups for a in g['accounts'] if a['eligible']}
+        if req.kind == 'block':
+            if not req.group or req.target not in blocked:
+                raise GuardError('Аккаунт защищён или ниже порога')
+            blocked = {req.target}
+            text = f'Заблокировать аккаунт #{req.target} и отключить его пробную подписку?'
+        else:
+            blocked -= handled
+            text = f'Включить автоблокировку с аккаунта №{p.threshold}? На ближайшей проверке под блокировку попадают {len(blocked)} аккаунтов.'
+        groups = [g for g in groups if any(a['id'] in blocked for a in g['accounts'])]
+        targets = contacts(groups, p, blocked)
+    text += f'\nПолучателей: {len(targets)} · Telegram: {sum(t for t, _ in targets.values())} · Email: {sum(e for _, e in targets.values())}'
+    if targets:
+        if any(email for _, email in targets.values()):
+            text += '\nТема: ' + p.subject
+        if set(targets) - blocked:
+            text += '\n\nПредупреждение\n' + p.warning
+        if set(targets) & blocked:
+            text += '\n\nПосле блокировки\n' + p.blocked
+    return p, groups, targets, text, sorted(blocked)
+
+
+async def check_reward(db, r):
+    # Existing ledger reverses an entire payment. Never hit another beneficiary.
+    source = await db.scalar(select(Transaction).where(Transaction.id == r['source']).with_for_update())
+    rows = list(
+        await db.scalars(
+            select(ReferralEarning)
+            .where(
+                ReferralEarning.source_transaction_id == r['source'],
+                ReferralEarning.reward_type == 'money',
+                ReferralEarning.amount_kopeks > 0,
+                ReferralEarning.reversed_at.is_(None),
+            )
+            .execution_options(populate_existing=True)
+        )
+    )
+    if (
+        not source
+        or source.user_id != r['friend']
+        or len(rows) != 1
+        or rows[0].id != r['id']
+        or rows[0].amount_kopeks != r['amount']
+    ):
+        raise GuardError('У платежа несколько начислений или сумма изменилась. Нужна отдельная проверка.')
+
+
+# Short-lived, one-use previews. Restart or another process fails closed.
+_pending = {}
+
+
+def signature(plan_data):
+    p, groups, targets, text, details = plan_data
+    return (p.model_dump(), [(g['key'], [a['id'] for a in g['accounts']]) for g in groups], targets, text, details)
+
+
+async def preview(db, actor, req):
+    data = await plan(db, req)
+    now = time.monotonic()
+    for key, (expires, *_) in list(_pending.items()):
+        if expires <= now:
+            _pending.pop(key, None)
+    if len(_pending) >= 100:
+        raise GuardError('Слишком много открытых подтверждений')
+    token = secrets.token_hex(12)
+    _pending[token] = (now + 300, actor, req, signature(data))
+    return {
+        'token': token,
+        'text': data[3],
+        'ids': list(data[2]),
+        'blocks': data[4] if isinstance(data[4], list) else [],
+    }
+
+
+async def block_one(db, uid, actor, p, version):
+    from app.services.user_service import UserService
+
+    row = await state(db, True)
+    if row.version != version:
+        return False
+    user = await db.scalar(
+        select(User)
+        .where(User.id == uid)
+        .options(selectinload(User.subscriptions))
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    staff = set(await db.scalars(select(UserRole.user_id).where(UserRole.user_id == uid, UserRole.is_active.is_(True))))
+    if not user or uid == actor or protection(user, staff, p) or await paid_users(db, [uid]):
+        return False
+    if not await UserService().block_user(db, uid, actor, reason='HWID: повторный пробный доступ'):
+        await db.rollback()
+        return False
+    row = await state(db, True)
+    row.runtime = {**row.runtime, 'handled': sorted(set(row.runtime.get('handled', [])) | {uid})}
+    record(row, f'#{actor} · заблокирован #{uid}')
+    await db.commit()
+    return True
+
+
+async def confirm(db, bot, actor, token):
+    pending = _pending.get(token)
+    if not pending or pending[1] != actor or pending[0] <= time.monotonic():
+        raise GuardError('Подтверждение устарело. Откройте предпросмотр заново.')
+    _, _, req, expected = _pending.pop(token)
+    data = await plan(db, req)
+    if signature(data) != expected:
+        raise GuardError('Список или условия изменились. Повторите предпросмотр.')
+    p, _, targets, _, details = data
+    row = await state(db, True)
+    if row.version != req.version:
+        raise GuardError('Настройки изменились')
+    if req.kind == 'save':
+        row.policy = p.model_dump()
+        row.version += 1
+        row.runtime = {**row.runtime, 'actor': actor, 'next': 0}
+        result = f'Настройки сохранены · {p.mode} · с №{p.threshold}'
+    elif req.kind == 'reverse':
+        from app.services.referral_commission_ledger import reverse_referral_commissions
+        from app.services.referral_withdrawal_service import referral_withdrawal_service
+
+        await check_reward(db, details)
+        outcome = await reverse_referral_commissions(db, details['source'], reason='hwid_manual_review')
+        if outcome.earnings_reversed != 1 or outcome.reversed_kopeks != details['amount']:
+            await db.rollback()
+            raise GuardError('Сумма изменилась. Списание отменено.')
+        result = f'Платёж #{details["source"]} · у #{details["owner"]} отменено {outcome.reversed_kopeks / 100:.2f} ₽, списано {outcome.debited_kopeks / 100:.2f} ₽'
+    else:
+        blocked = set()
+        if req.kind == 'block':
+            if not await block_one(db, req.target, actor, p, req.version):
+                raise GuardError('Блокировка не выполнена. Обновите отчёт.')
+            blocked.add(req.target)
+        else:
+            await db.commit()
+        prefix = f'Заблокирован #{req.target}. ' if blocked else f'Предупреждение · аккаунтов {len(targets)}. '
+        result = prefix + await deliver(db, bot, p, targets, blocked)
+        row = await state(db, True)
+    record(row, f'#{actor} · {result}')
+    await db.commit()
+    if req.kind == 'reverse':
+        await referral_withdrawal_service.notify_remembered_auto_rejections(db)
+    return result
+
+
+async def run_due(db, bot):
+    row = await state(db, True)
+    p = Policy(**row.policy)
+    now = time.time()
+    if p.mode == 'manual' or row.runtime.get('next', 0) > now:
+        return
+    version = row.version
+    actor = row.runtime.get('actor')
+    row.runtime = {**row.runtime, 'next': now + p.interval * 60}
+    await db.commit()
+    from app.services.permission_service import PermissionService
+
+    admin = await db.get(User, actor) if actor else None
+    if not admin or admin.status != 'active' or not (await PermissionService.check_permission(db, admin, '*:*'))[0]:
+        row = await state(db, True)
+        if row.version == version:
+            row.policy = {**row.policy, 'mode': 'manual'}
+            row.version += 1
+            record(row, 'Автопроверка отключена: нет прав у владельца настройки')
+            await db.commit()
+        return
+    try:
+        groups = await scan(db, p)
+    except Exception:
+        await db.rollback()
+        row = await state(db, True)
+        record(row, 'Ошибка фоновой проверки HWID. Проверьте соединение с RemnaWave.')
+        await db.commit()
+        raise
+    row = await state(db, True)
+    if row.version != version:
+        return
+    candidates = {a['id'] for g in groups for a in g['accounts'] if a['eligible']} - set(row.runtime.get('handled', []))
+    markers = {
+        g['key']
+        + ':'
+        + ','.join(str(a['id']) for a in g['accounts'])
+        + ':'
+        + str(sum(r['amount'] for r in g['rewards']))
+        for g in groups
+        if g['linked'] or len(g['accounts']) >= p.threshold
+    }
+    new = markers - set(row.runtime.get('seen', []))
+    row.runtime = {**row.runtime, 'seen': sorted(markers), 'last_scan': datetime.now(UTC).isoformat()}
+    await db.commit()
+    blocked = set()
+    if p.mode == 'block':
+        for uid in sorted(candidates):
+            if await block_one(db, uid, actor, p, version):
+                blocked.add(uid)
+    text = f'HWID · групп: {len(groups)}, новых или изменённых: {len(new)}, с рефералами: {sum(g["linked"] for g in groups)}, кандидатов: {len(candidates)}, блокировок: {len(blocked)}'
+    if blocked:
+        affected = [g for g in groups if any(a['id'] in blocked for a in g['accounts'])]
+        text += ' · ' + await deliver(db, bot, p, contacts(affected, p, blocked), blocked)
+    row = await state(db, True)
+    record(row, text)
+    await db.commit()
+    if p.alerts and (new or blocked):
+        for g in groups:
+            if len(text) > 1200:
+                break
+            if any(key.startswith(g['key'] + ':') for key in new):
+                ids = ', '.join('#' + str(a['id']) for a in g['accounts'][:6])
+                amount = sum(r['amount'] for r in g['rewards'])
+                text += f'\n{g["device"]} · {ids}' + (f' · связь, {amount / 100:.2f} ₽' if g['linked'] else '')
+        for tid in settings.get_admin_ids():
+            try:
+                await bot.send_message(tid, text + '\nRemnaWave → Конфликты HWID → Проверка аккаунтов', parse_mode=None)
+            except Exception:
+                logger.warning('HWID admin alert failed')
+
+
+async def run_guard(bot):
+    while True:
+        try:
+            async with AsyncSessionLocal() as db:
+                await run_due(db, bot)
+        except Exception:
+            logger.exception('HWID background scan failed')
+        await asyncio.sleep(60)

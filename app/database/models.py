@@ -4194,6 +4194,15 @@ class FaqPage(Base):
     updated_at = Column(AwareDateTime(), default=func.now(), onupdate=func.now())
 
 
+class HwidGuardState(Base):
+    __tablename__ = 'hwid_guard_state'
+
+    id = Column(Integer, primary_key=True, autoincrement=False)
+    version = Column(Integer, nullable=False, default=0)
+    policy = Column(JSON, nullable=False, default=dict)
+    runtime = Column(JSON, nullable=False, default=dict)
+
+
 class SystemSetting(Base):
     __tablename__ = 'system_settings'
 

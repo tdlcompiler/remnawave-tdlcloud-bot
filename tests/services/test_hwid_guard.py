@@ -1,0 +1,217 @@
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+import pytest_asyncio
+
+from app.database.models import Base, PromoCode, PromoCodeUse, ReferralEarning, Subscription, Transaction, User
+from app.services import hwid_guard as guard
+from app.services.hwid_conflict_service import HwidConflict, HwidConflictAccount, HwidConflictScanResult
+from app.services.permission_service import PermissionService
+from app.services.user_service import UserService
+from tests.fixtures.sqlite_memory import memory_session
+
+
+pytestmark = pytest.mark.asyncio
+
+
+@pytest_asyncio.fixture
+async def db(monkeypatch):
+    async with memory_session(monkeypatch, list(Base.metadata.sorted_tables)) as session:
+        now = datetime.now(UTC)
+        for i in [1, 2, 3, 4, 5]:
+            session.add(
+                User(
+                    id=i,
+                    telegram_id=1000 + i if i != 3 else None,
+                    email=f'a{i}@example.org',
+                    email_verified=i != 2,
+                    referred_by_id=1 if i == 3 else None,
+                    created_at=now + timedelta(seconds=i),
+                    balance_kopeks=10000 if i == 1 else 0,
+                )
+            )
+            session.add(
+                Subscription(
+                    id=i,
+                    user_id=i,
+                    remnawave_short_id=f'test{i}',
+                    is_trial=i != 4,
+                    status='active',
+                    end_date=now + timedelta(days=3),
+                )
+            )
+        session.add(Transaction(id=10, user_id=3, type='deposit', amount_kopeks=12000, is_completed=True))
+        session.add(
+            ReferralEarning(
+                id=11,
+                referral_id=3,
+                user_id=1,
+                reason='referral_first_topup',
+                amount_kopeks=7200,
+                source_transaction_id=10,
+            )
+        )
+        session.add(PromoCode(id=1, code='NY', type='subscription_days'))
+        session.add(PromoCodeUse(user_id=3, promocode_id=1))
+        await session.commit()
+        accounts = [HwidConflictAccount(remnawave_id=i, user_id=i, subscription_id=i) for i in [3, 2, 2, 4, 1]]
+        report = HwidConflictScanResult(5, 1, 4, 0, [HwidConflict('private-identifier-12345678', accounts)])
+
+        async def mock_scan(self, db):
+            await db.rollback()
+            return report
+
+        monkeypatch.setattr(guard.HwidConflictService, 'scan_conflicts', mock_scan)
+        monkeypatch.setattr(guard, 'is_protected_from_blocking', lambda u: u.id == 5)
+        monkeypatch.setattr(UserService, 'block_user', AsyncMock(return_value=True))
+        monkeypatch.setattr(PermissionService, 'check_permission', AsyncMock(return_value=(True, 'ok')))
+        yield session
+
+
+async def test_report_and_safety(db):
+    p = guard.Policy()
+    groups = await guard.scan(db, p)
+    (g,) = groups
+    assert [a['id'] for a in g['accounts']] == [1, 2, 3, 4]
+    assert [a['id'] for a in g['accounts'] if a['eligible']] == [3]
+    assert g['accounts'][2]['codes'] == ['NY'] and g['linked'] and g['rewards'][0]['amount'] == 7200
+    assert guard.contacts(groups, p) == {3: (False, True)}
+    assert guard.contacts(groups, guard.Policy(recipients='first', channel='both')) == {1: (True, True)}
+    assert guard.contacts(groups, guard.Policy(recipients='all', channel='email')) == {
+        1: (False, True),
+        3: (False, True),
+        4: (False, True),
+    }
+    assert guard.contacts(groups, guard.Policy(recipients='none')) == {}
+    assert not guard.contacts(await guard.scan(db, guard.Policy(exempt=[3])), p)
+    assert 'private-identifier' not in str(g)
+    await guard.run_due(db, AsyncMock())
+    UserService.block_user.assert_not_awaited()
+
+
+async def test_preview_binding_and_shared_warning(db, monkeypatch):
+    from app.cabinet.services.email_service import email_service
+
+    send = Mock(return_value=True)
+    monkeypatch.setattr(email_service, 'send_email', send)
+    bot = AsyncMock()
+    p = guard.Policy(warning='Test <b> &', channel='both')
+    req = guard.Request(kind='save', policy=p, version=0)
+    first, stale = [await guard.preview(db, 5, req) for _ in range(2)]
+    with pytest.raises(guard.GuardError):
+        await guard.confirm(db, bot, 4, first['token'])
+    await guard.confirm(db, bot, 5, first['token'])
+    for item in (first, stale):
+        with pytest.raises(guard.GuardError):
+            await guard.confirm(db, bot, 5, item['token'])
+    preview = await guard.preview(db, 5, guard.Request(kind='warn', version=1, legacy_filter='all'))
+    assert p.warning in preview['text']
+    bot.send_message.assert_not_awaited()
+    await guard.confirm(db, bot, 5, preview['token'])
+    assert bot.send_message.await_count == 3 and send.call_count == 3
+    assert 'Test &lt;b&gt; &amp;' in send.call_args.kwargs['body_html']
+    assert bot.send_message.await_args.args[1] == p.warning
+    with pytest.raises(guard.GuardError):
+        await guard.confirm(db, bot, 5, preview['token'])
+
+
+async def test_only_opt_in_blocks_and_does_not_repeat(db):
+    bot = AsyncMock()
+    for i, mode in enumerate(('watch', 'block')):
+        p = guard.Policy(mode=mode, alerts=False, recipients='none')
+        preview = await guard.preview(db, 5, guard.Request(kind='save', policy=p, version=i))
+        UserService.block_user.assert_not_awaited()
+        await guard.confirm(db, bot, 5, preview['token'])
+        UserService.block_user.assert_not_awaited()
+        await guard.run_due(db, bot)
+    row = await guard.state(db)
+    row.runtime = {**row.runtime, 'next': 0}
+    await db.commit()
+    await guard.run_due(db, bot)
+    UserService.block_user.assert_awaited_once()
+    assert UserService.block_user.await_args.args[1] == 3
+    bot.send_message.assert_not_awaited()
+
+
+async def test_changed_eligibility_cancels_confirmation(db):
+    g = guard.group_id('private-identifier-12345678')
+    req = guard.Request(kind='block', version=0, group=g, target=3)
+    preview = await guard.preview(db, 5, req)
+    (await db.get(User, 3)).has_had_paid_subscription = True
+    await db.commit()
+    with pytest.raises(guard.GuardError):
+        await guard.confirm(db, AsyncMock(), 5, preview['token'])
+    UserService.block_user.assert_not_awaited()
+
+
+async def test_manual_ledger_reversal_only_once(db):
+    req = guard.Request(kind='reverse', version=0, group=guard.group_id('private-identifier-12345678'), target=11)
+    first, second = [await guard.preview(db, 5, req) for _ in range(2)]
+    assert (await db.get(User, 1)).balance_kopeks == 10000
+    await guard.confirm(db, AsyncMock(), 5, first['token'])
+    assert (await db.get(User, 1)).balance_kopeks == 2800
+    with pytest.raises(guard.GuardError):
+        await guard.confirm(db, AsyncMock(), 5, second['token'])
+    assert (await db.get(User, 1)).balance_kopeks == 2800
+
+
+async def test_manual_warning_template_roundtrip_api_bot(db):
+    from app.cabinet.routes import admin_hwid
+    from app.handlers.admin.hwid_guard import controls, policy_input
+
+    actor = await db.get(User, 5)
+    msg, state, cb = AsyncMock(), AsyncMock(), AsyncMock()
+    msg.text = 'Custom message'
+    state.get_data.return_value = {'hg_version': 0, 'hg_field': 'warning'}
+    await policy_input.__wrapped__.__wrapped__(msg, actor, state, db)
+    markup = msg.answer.await_args.kwargs['reply_markup']
+    cb.data = markup.inline_keyboard[0][0].callback_data
+    await controls.__wrapped__.__wrapped__(cb, actor, state, db)
+    info = await admin_hwid.settings(actor, db)
+    assert info['policy'].warning == 'Custom message' and info['policy'].mode == 'manual'
+    cb.data = 'admin_rw_hwid_conflicts_notify:all:1'
+    await controls.__wrapped__.__wrapped__(cb, actor, state, db)
+    assert 'Custom message' in cb.message.edit_text.await_args.args[0]
+    cb.bot.send_message.assert_not_awaited()
+
+
+async def test_never_block_paid_or_unknown(db):
+    p = guard.Policy(threshold=2)
+    (await db.get(Transaction, 10)).payment_method = 'yookassa'
+    await db.commit()
+    (group,) = await guard.scan(db, p)
+    assert not group['accounts'][2]['eligible']
+    report = await guard.HwidConflictService().scan_conflicts(db)
+    report.conflicts[0].accounts.append(HwidConflictAccount(remnawave_id=99))
+    (group,) = await guard.scan(db, p, report=report)
+    assert group['unknown'] and not any(a['eligible'] for a in group['accounts'])
+
+
+async def test_alerts_are_deduplicated_and_never_contact_users_in_watch_mode(db, monkeypatch):
+    bot = AsyncMock()
+    monkeypatch.setattr(guard.settings, 'ADMIN_IDS', '99999')
+    p = guard.Policy(mode='watch', alerts=True)
+    req = guard.Request(kind='save', version=0, policy=p)
+    await guard.confirm(db, bot, 5, (await guard.preview(db, 5, req))['token'])
+    await guard.run_due(db, bot)
+    row = await guard.state(db)
+    row.runtime = {**row.runtime, 'next': 0}
+    await db.commit()
+    await guard.run_due(db, bot)
+    bot.send_message.assert_awaited_once()
+    assert bot.send_message.await_args.args[0] == 99999
+    UserService.block_user.assert_not_awaited()
+
+
+async def test_no_reversal_across_multiple_beneficiaries(db):
+    db.add(
+        ReferralEarning(
+            referral_id=3, user_id=2, reason='referral_commission_topup', amount_kopeks=1100, source_transaction_id=10
+        )
+    )
+    await db.commit()
+    req = guard.Request(kind='reverse', version=0, group=guard.group_id('private-identifier-12345678'), target=11)
+    with pytest.raises(guard.GuardError):
+        await guard.preview(db, 5, req)
+    assert (await db.get(User, 1)).balance_kopeks == 10000
