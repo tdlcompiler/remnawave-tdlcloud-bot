@@ -4862,7 +4862,7 @@ async def _extend_subscription_by_days(
             logger.error('Подписка не найдена для пользователя', user_id=user_id)
             return False
 
-        await extend_subscription(db, subscription, days, commit=False)
+        await extend_subscription(db, subscription, days, commit=False, manual_source='bot')
         now = datetime.now(UTC)
         if days < 0 and subscription.end_date <= now:
             subscription.status = SubscriptionStatus.EXPIRED.value
@@ -5004,7 +5004,10 @@ async def _activate_user_subscription(
         await undo_grace_overlay_echo(db, subscription)
         subscription.status = SubscriptionStatus.ACTIVE.value
         if subscription.end_date <= datetime.now(UTC):
+            from app.database.crud.subscription import record_manual_trial_extension
+
             subscription.end_date = datetime.now(UTC) + timedelta(days=1)
+            record_manual_trial_extension(db, subscription, 'bot')
             subscription.pending_panel_expire_at = subscription.end_date
         # Условия тарифа на новый срок: база тарифа + активные докупки.
         await reconcile_tariff_traffic_limit(db, subscription)

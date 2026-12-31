@@ -89,6 +89,7 @@ def home(data):
 CATEGORIES = {
     'queue': 'На проверку',
     'trial': 'Триалы',
+    'manual': 'Продления',
     'switch': 'Платная → триал',
     'referral': 'Начисления',
     'promo': 'Промокоды',
@@ -114,6 +115,8 @@ def page_view(groups, offset, category='queue'):
             labels.append('✓')
         if g['amount']:
             labels.append(f'{g["amount"] / 100:.2f} ₽')
+        if g.get('manual'):
+            labels.append(f'Ручная проверка ×{g["manual"]}')
         if g['trials']:
             labels.append(f'Триал ×{len(g["trials"])}')
         if g.get('transitions'):
@@ -177,6 +180,11 @@ def detail(g, offset, category='queue', page=0):
         sub = a['subscription']
         lines.append(sub['label'] + (' ' + _msk(sub['end']) if sub['end'] else ''))
         lines.append('Без автоблокировки · ' + reason if a['reason'] else reason)
+        for extension in a.get('extensions', []):
+            lines.append('Ручная проверка · ' + extension['reason'])
+            if extension['expected']:
+                lines.append('По условиям до ' + _msk(extension['expected']))
+            lines.append('Фактически до ' + _msk(extension['end']))
         if transition := a['transition']:
             lines.append(f'Платная → триал · у #{transition["source"]} подписка истекла {_msk(transition["ended"])}')
         if a['inviter']:

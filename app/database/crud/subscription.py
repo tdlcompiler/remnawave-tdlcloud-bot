@@ -1642,11 +1642,28 @@ async def _is_free_source_tariff(db: AsyncSession, tariff_id: int) -> bool:
         return False
 
 
+def record_manual_trial_extension(db, subscription, source):
+    from app.database.models import SubscriptionEvent
+
+    if subscription.is_trial:
+        db.add(
+            SubscriptionEvent(
+                user_id=subscription.user_id,
+                subscription_id=subscription.id,
+                event_type='manual_trial_extension',
+                occurred_at=datetime.now(UTC),
+                message='Триал продлён администратором',
+                extra={'source': source, 'end': subscription.end_date.isoformat()},
+            )
+        )
+
+
 async def extend_subscription(
     db: AsyncSession,
     subscription: Subscription,
     days: int,
     *,
+    manual_source: str | None = None,
     tariff_id: int | None = None,
     traffic_limit_gb: int | None = None,
     device_limit: int | None = None,
@@ -2102,6 +2119,8 @@ async def extend_subscription(
 
     if not account_suspended:
         await stage_managed_sync(db, subscription)
+    if manual_source and days > 0:
+        record_manual_trial_extension(db, subscription, manual_source)
     if commit:
         await db.commit()
         await db.refresh(subscription, ['tariff'])

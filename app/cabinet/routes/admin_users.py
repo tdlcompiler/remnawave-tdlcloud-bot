@@ -17,6 +17,7 @@ from app.database.crud.campaign import get_campaign_registration_by_user
 from app.database.crud.subscription import (
     SubscriptionChangedUnderLock,
     extend_subscription,
+    record_manual_trial_extension,
 )
 from app.database.crud.subscription_segments import segment_condition, subscription_segment
 from app.database.crud.tariff import get_tariff_by_id
@@ -1431,7 +1432,7 @@ async def update_user_subscription(
             )
 
         try:
-            await extend_subscription(db, subscription, request.days)
+            await extend_subscription(db, subscription, request.days, manual_source='cabinet')
         except SubscriptionChangedUnderLock:
             await db.rollback()
             raise HTTPException(
@@ -1499,7 +1500,10 @@ async def update_user_subscription(
                 detail='end_date parameter is required',
             )
 
+        previous_end = subscription.end_date
         subscription.end_date = request.end_date
+        if not previous_end or request.end_date > previous_end:
+            record_manual_trial_extension(db, subscription, 'cabinet')
         if request.end_date > datetime.now(UTC):
             subscription.status = SubscriptionStatus.ACTIVE.value
         else:
@@ -1821,6 +1825,7 @@ async def update_user_subscription(
         if subscription.end_date and subscription.end_date <= datetime.now(UTC):
             # Extend by 30 days if expired
             subscription.end_date = datetime.now(UTC) + timedelta(days=30)
+            record_manual_trial_extension(db, subscription, 'cabinet')
             subscription.pending_panel_expire_at = subscription.end_date
         await db.commit()
         await db.refresh(subscription)

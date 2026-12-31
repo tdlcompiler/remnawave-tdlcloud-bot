@@ -458,3 +458,60 @@ async def test_device_scope_exempt_and_staff_do_not_change_rank(db):
     assert not g['transitions']
     assert g['accounts'][-1]['subscription']['label'] == 'Платная подписка активна до'
     assert not guard.subscription_info([], datetime.now(UTC))['end']
+
+
+@pytest.mark.parametrize('manual', [True, False])
+async def test_extended_trial_manual_review(db, manual):
+    from app.database.crud.subscription import record_manual_trial_extension
+    from app.handlers.admin.hwid_guard import detail
+
+    p = guard.Policy(mode='block', threshold=3, warn_before=True, recipients='all')
+    sub = await db.get(Subscription, 3)
+    sub.end_date += timedelta(days=30)
+    if manual:
+        record_manual_trial_extension(db, sub, 'bot')
+    await db.commit()
+    (g,) = await guard.scan(db, p)
+    assert guard.matches(g, 'manual') and not g['trials']
+    assert 3 not in guard.contacts([g], p)
+    assert 'Ручная проверка' in detail(g, 0)[0]
+    assert ('Есть ручное продление' if manual else 'Источник продления неизвестен') in detail(g, 0)[0]
+    assert not await guard.block_one(db, 3, 5, p, (await guard.state(db)).version)
+    UserService.block_user.assert_not_awaited()
+    await guard.mark_review(db, 5, guard.Review(group=g['key'], marker=g['marker'], reviewed=True))
+    (done,) = await guard.scan(db, p)
+    assert guard.matches(done, 'done') and not guard.matches(done, 'manual')
+    sub = await db.get(Subscription, 3)
+    sub.end_date += timedelta(days=1)
+    await db.commit()
+    (changed,) = await guard.scan(db, p)
+    assert guard.matches(changed, 'manual')
+
+
+async def test_activation_duration_and_late_extension(db):
+    from app.database.models import SubscriptionEvent
+
+    p = guard.Policy(mode='block', threshold=3, warn_before=True)
+    sub = await db.get(Subscription, 3)
+    sub.end_date = sub.start_date + timedelta(days=30)
+    db.add(
+        SubscriptionEvent(
+            user_id=3,
+            subscription_id=3,
+            event_type='activation',
+            occurred_at=sub.start_date,
+            message='Trial activation',
+            extra={'trial_duration_days': 30},
+        )
+    )
+    await db.commit()
+    (g,) = await guard.scan(db, p)
+    assert g['trials'] == [3] and not g['manual']
+    version = (await guard.state(db)).version
+    sub = await db.get(Subscription, 3)
+    sub.end_date += timedelta(days=1)
+    await db.commit()
+    assert not await guard.block_one(db, 3, 5, p, version)
+    UserService.block_user.assert_not_awaited()
+    (g,) = await guard.scan(db, p.model_copy(update={'threshold': 4}))
+    assert not g['warnings'] and guard.matches(g, 'manual')

@@ -6,7 +6,7 @@ import re
 import secrets
 import time
 from collections import defaultdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
 
 import structlog
@@ -16,8 +16,19 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 
+from app.config import settings
 from app.database.database import AsyncSessionLocal
-from app.database.models import HwidGuardState, PromoCode, PromoCodeUse, ReferralEarning, Transaction, User, UserRole
+from app.database.models import (
+    HwidGuardState,
+    PromoCode,
+    PromoCodeUse,
+    ReferralEarning,
+    Subscription,
+    SubscriptionEvent,
+    Transaction,
+    User,
+    UserRole,
+)
 from app.services import hwid_notice
 from app.services.hwid_conflict_service import HwidConflictService
 from app.services.rbac_bootstrap_service import is_protected_from_blocking
@@ -209,6 +220,70 @@ def subscription_info(subs, now):
     return {'label': title, 'end': sub.end_date.isoformat() if sub.end_date else None}
 
 
+async def trial_reviews(db, ids, *, lock=False):
+    """Check all active trials of the account, even on a different device."""
+    now = datetime.now(UTC)
+    query = (
+        select(Subscription)
+        .where(
+            Subscription.user_id.in_(ids),
+            Subscription.is_trial.is_(True),
+            Subscription.status.in_(('active', 'trial')),
+            Subscription.end_date > now,
+        )
+        .order_by(Subscription.id)
+    )
+    if lock:
+        query = query.with_for_update().execution_options(populate_existing=True)
+    subs = (await db.scalars(query)).all()
+    if not subs:
+        return {}
+    events = await db.scalars(
+        select(SubscriptionEvent)
+        .where(
+            SubscriptionEvent.subscription_id.in_([s.id for s in subs]),
+            SubscriptionEvent.event_type.in_(('activation', 'manual_trial_extension')),
+        )
+        .order_by(SubscriptionEvent.occurred_at, SubscriptionEvent.id)
+    )
+    activations, manual = {}, {}
+    for event in events:
+        key = (event.user_id, event.subscription_id)
+        if event.event_type == 'manual_trial_extension':
+            manual[key] = event
+        elif event.message == 'Trial activation':
+            activations[key] = event
+            manual.pop(key, None)
+    reviews = defaultdict(list)
+    for sub in subs:
+        key = (sub.user_id, sub.id)
+        activation = activations.get(key)
+        days = (activation.extra or {}).get('trial_duration_days') if activation else None
+        if type(days) is not int or not 0 < days <= 3650:
+            days = settings.TRIAL_DURATION_DAYS
+        start = sub.start_date or sub.created_at
+        if activation and (not start or activation.occurred_at < start):
+            start = activation.occurred_at
+        expected = start + timedelta(days=days) if start else None
+        if key in manual:
+            reason = 'Есть ручное продление'
+        elif not expected:
+            reason = 'Нет даты начала триала'
+        elif sub.end_date > expected + timedelta(seconds=1):
+            reason = 'Источник продления неизвестен'
+        else:
+            continue
+        reviews[sub.user_id].append(
+            dict(
+                subscription_id=sub.id,
+                reason=reason,
+                expected=expected.isoformat() if expected else None,
+                end=sub.end_date.isoformat(),
+            )
+        )
+    return reviews
+
+
 async def scan(db, policy, *, report=None, legacy_filter=''):
     if report is None:
         report = await HwidConflictService().scan_conflicts(db)
@@ -255,6 +330,7 @@ async def scan(db, policy, *, report=None, legacy_filter=''):
         .order_by(ReferralEarning.id)
     ):
         earnings[e.user_id].append(e)
+    extensions = await trial_reviews(db, ids)
     reviews = (await state(db)).runtime.get('reviews', {})
     groups = []
     for c in conflicts:
@@ -272,6 +348,8 @@ async def scan(db, policy, *, report=None, legacy_filter=''):
             reason = protection(u, staff, policy)
             if u.id in paid:
                 reason = reason or 'Есть оплаты'
+            if u.id in extensions:
+                reason = reason or 'Триал на ручной проверке'
             bindings = [a for a in c.accounts if a.user_id == u.id]
             sub_ids = {a.subscription_id for a in bindings}
             panels = {a.remnawave_id for a in bindings if a.remnawave_id}
@@ -333,6 +411,7 @@ async def scan(db, policy, *, report=None, legacy_filter=''):
                     account_rank=account_rank if counted else None,
                     subscription=subscription_info(subs, now),
                     transition=transition,
+                    extensions=extensions.get(u.id, []),
                     eligible=counted and account_rank >= policy.threshold and not reason,
                     warn_due=policy.warn_before
                     and policy.mode == 'block'
@@ -368,8 +447,10 @@ async def scan(db, policy, *, report=None, legacy_filter=''):
         transitions = [
             (a['id'], a['transition']['source'], a['transition']['ended']) for a in accounts if a['transition']
         ]
+        manual = [(a['id'], a['extensions']) for a in accounts if a['extensions']]
         marker = group_id(
             repr((trials, trial_subs, rewards, repeated))
+            + (repr(manual) if manual else '')
             + (repr(warnings) if warnings else '')
             + (repr(transitions) if transitions else '')
         )
@@ -386,6 +467,7 @@ async def scan(db, policy, *, report=None, legacy_filter=''):
                 trials=trials,
                 warnings=warnings,
                 transitions=len(transitions),
+                manual=len(manual),
                 marker=marker,
                 reviewed=reviews.get(key) == marker,
             )
@@ -399,6 +481,7 @@ def matches(g, category='queue'):
     if g['reviewed']:
         return category == 'done'
     flags = {
+        'manual': g.get('manual'),
         'switch': g.get('transitions'),
         'trial': g['trials'] or g.get('warnings'),
         'referral': g['rewards'],
@@ -407,13 +490,13 @@ def matches(g, category='queue'):
     return any(flags.values()) if category == 'queue' else bool(flags.get(category))
 
 
-def contacts(groups, p, blocked=None):
+def contacts(groups, p, blocked=None, *, referral=False):
     """First account = oldest registration. One notification per user across devices."""
     result = {}
     for g in groups:
         for a in g['accounts']:
             uid = a['id']
-            if not a['contact'] or p.recipients == 'none':
+            if (not referral and a.get('extensions')) or not a['contact'] or p.recipients == 'none':
                 continue
             if p.recipients == 'first' and (g['unknown'] or a['rank'] != 1):
                 continue
@@ -570,7 +653,7 @@ async def plan(db, req):
         if req.target:
             if not req.group:
                 raise GuardError('Выберите группу')
-            targets = contacts(groups, p.model_copy(update={'recipients': 'all'}))
+            targets = contacts(groups, p.model_copy(update={'recipients': 'all'}), referral=req.kind == 'referral')
             targets = {uid: v for uid, v in targets.items() if uid == req.target}
         else:
             targets = contacts(groups, p.model_copy(update={'recipients': p.warning_recipients}))
@@ -688,6 +771,8 @@ async def block_one(db, uid, actor, p, version):
     staff = set(await db.scalars(select(UserRole.user_id).where(UserRole.user_id == uid, UserRole.is_active.is_(True))))
     if not user or uid == actor or protection(user, staff, p) or await paid_users(db, [uid]):
         return False
+    if await trial_reviews(db, [uid], lock=True):
+        return False
     if not await UserService().block_user(db, uid, actor, reason='HWID: повторный пробный доступ'):
         await db.rollback()
         return False
@@ -798,6 +883,7 @@ async def run_due(db, bot):
         if row.version != version:
             return
         already = set(row.runtime.get('warned', [])) | await paid_users(db, list(early))
+        already.update(await trial_reviews(db, list(early)))
         early = {uid: v for uid, v in early.items() if uid not in already and uid != actor}
         # Claim before sending, so repeated scans cannot notify the same account twice.
         row.runtime = {**row.runtime, 'warned': sorted(set(row.runtime.get('warned', [])) | set(early))}

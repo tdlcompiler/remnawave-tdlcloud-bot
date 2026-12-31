@@ -17,6 +17,7 @@ from app.database.crud.subscription import (
     get_subscription_by_id,
     reactivate_subscription,
     reconcile_tariff_traffic_limit,
+    record_manual_trial_extension,
 )
 from app.database.crud.tariff import get_tariff_by_id
 from app.database.crud.user import add_user_balance, get_user_by_id
@@ -168,7 +169,7 @@ async def _do_extend_subscription(
             username=user.username,
         )
 
-    await extend_subscription(db, sub, days)
+    await extend_subscription(db, sub, days, manual_source='bulk')
     await db.refresh(sub)
     await _sync_subscription_to_panel(db, user, sub)
 
@@ -259,6 +260,7 @@ async def _do_activate_subscription(
     if sub.end_date and sub.end_date <= datetime.now(UTC):
         # Extend by 30 days if expired
         sub.end_date = datetime.now(UTC) + timedelta(days=30)
+        record_manual_trial_extension(db, sub, 'bulk')
         sub.pending_panel_expire_at = sub.end_date
     # Условия тарифа на новый срок: база тарифа + активные докупки.
     await reconcile_tariff_traffic_limit(db, sub)
