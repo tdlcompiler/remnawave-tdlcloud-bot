@@ -374,6 +374,7 @@ class SubscriptionRenewalService:
         pricing: SubscriptionRenewalPricing | RenewalPricing,
         *,
         charge_balance_amount: int | None = None,
+        provider_credit_kopeks: int = 0,
         description: str | None = None,
         payment_method: PaymentMethod | None = None,
         renewal_operation: SubscriptionRenewalOperation | None = None,
@@ -421,6 +422,20 @@ class SubscriptionRenewalService:
                 or renewal_operation.expected_end_date != old_end_date
             ):
                 raise ValueError('Renewal operation does not match locked subscription')
+            # The invoice includes the debt at checkout. Keep any later top-ups intact.
+            if provider_credit_kopeks:
+                if provider_credit_kopeks < 0 or payment_method != PaymentMethod.CRYPTOBOT or charge_from_balance:
+                    raise ValueError('Invalid renewal credit')
+                user.balance_kopeks += provider_credit_kopeks
+                await create_transaction(
+                    db=db,
+                    user_id=user.id,
+                    type=TransactionType.DEPOSIT,
+                    amount_kopeks=provider_credit_kopeks,
+                    description='Пополнение баланса при продлении подписки',
+                    payment_method=payment_method,
+                    commit=False,
+                )
             was_trial = bool(subscription_before.is_trial)
             conversion_terms = {}
             if was_trial:
@@ -649,6 +664,4 @@ class SubscriptionRenewalService:
 def calculate_missing_amount(balance_kopeks: int, total_kopeks: int) -> int:
     if total_kopeks <= 0:
         return 0
-    if balance_kopeks <= 0:
-        return total_kopeks
-    return max(0, total_kopeks - min(balance_kopeks, total_kopeks))
+    return max(0, total_kopeks - balance_kopeks)

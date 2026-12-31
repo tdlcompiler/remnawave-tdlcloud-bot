@@ -14,6 +14,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
+
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 if str(ROOT_DIR) not in sys.path:
@@ -198,7 +200,7 @@ async def test_maybe_notify_sends_first_then_silent(monkeypatch):
     svc = ms.MonitoringService(bot=object())  # truthy bot so the telegram branch is taken
     sent: list[bool] = []
 
-    async def fake_send(user, balance, required, *, subscription=None, is_final=False):
+    async def fake_send(user, balance, required, *, subscription=None, is_final=False, cause='insufficient_balance'):
         sent.append(is_final)
 
     monkeypatch.setattr(svc, '_send_autopay_failed_notification', fake_send)
@@ -224,7 +226,7 @@ async def test_maybe_notify_final_when_inside_window(monkeypatch):
     svc = ms.MonitoringService(bot=object())
     sent: list[bool] = []
 
-    async def fake_send(user, balance, required, *, subscription=None, is_final=False):
+    async def fake_send(user, balance, required, *, subscription=None, is_final=False, cause='insufficient_balance'):
         sent.append(is_final)
 
     monkeypatch.setattr(svc, '_send_autopay_failed_notification', fake_send)
@@ -324,7 +326,8 @@ async def test_email_only_path_uses_cause_specific_reason(monkeypatch):
     svc = ms.MonitoringService(bot=None)
     reasons: list[str] = []
 
-    async def fake_notify(*, user, reason):
+    async def fake_notify(*, user, reason, missing_kopeks):
+        assert missing_kopeks == (0 if reason == 'Ошибка списания средств' else 50000)
         reasons.append(reason)
 
     monkeypatch.setattr(ms.notification_delivery_service, 'notify_autopay_failed', fake_notify)
@@ -341,7 +344,8 @@ async def test_email_only_path_uses_cause_specific_reason(monkeypatch):
         user, 50000, SimpleNamespace(id=8, end_date=now + timedelta(hours=40)), now, cause='insufficient_balance'
     )
 
-    assert reasons == ['Ошибка списания средств', 'Недостаточно средств на балансе']
+    assert reasons[0] == 'Ошибка списания средств'
+    assert 'Не хватает 500 ₽' in reasons[1]
 
 
 async def test_email_only_final_reminder_reason(monkeypatch):
@@ -351,7 +355,8 @@ async def test_email_only_final_reminder_reason(monkeypatch):
     svc = ms.MonitoringService(bot=None)
     reasons: list[str] = []
 
-    async def fake_notify(*, user, reason):
+    async def fake_notify(*, user, reason, missing_kopeks):
+        assert missing_kopeks == (0 if reason == 'Ошибка списания средств' else 50000)
         reasons.append(reason)
 
     monkeypatch.setattr(ms.notification_delivery_service, 'notify_autopay_failed', fake_notify)
@@ -366,5 +371,37 @@ async def test_email_only_final_reminder_reason(monkeypatch):
     # Same cycle (end_date unchanged) but the tick now lands inside the 3h window → 'final'.
     await svc._maybe_notify_autopay_failure(user, 50000, sub, now + timedelta(hours=38))
 
-    assert reasons[0] == 'Недостаточно средств на балансе'
+    assert reasons[0].startswith('Недостаточно средств на балансе')
+    assert all('Не хватает 500 ₽' in reason for reason in reasons)
     assert reasons[1].startswith('Последнее напоминание')
+
+
+@pytest.mark.parametrize('final', [False, True])
+async def test_debt_notification_uses_exact_kopeks(monkeypatch, final):
+    from app.services import monitoring_service as ms
+
+    monkeypatch.setattr(ms.settings, 'PRICE_ROUNDING_ENABLED', True)
+    svc = ms.MonitoringService(bot=object())
+    svc._send_message_with_logo = AsyncMock()
+    user = SimpleNamespace(telegram_id=555, language='ru')
+    sub = SimpleNamespace(id=42, end_date=datetime.fromtimestamp(123, UTC))
+    await svc._send_autopay_failed_notification(user, -6366, 20000, subscription=sub, is_final=final)
+    sent = svc._send_message_with_logo.await_args.kwargs
+    assert all(v in sent['text'] for v in ['200 ₽', '-63.66 ₽', '263.66 ₽', 'Задолженность'])
+    button = sent['reply_markup'].inline_keyboard[0][0]
+    assert button.text == 'Пополнить на 263.66 ₽'
+    assert button.callback_data == 'autopay_topup:42:123'
+    await svc._send_autopay_failed_notification(user, 30000, 20000, subscription=sub, cause='charge_error')
+    sent = svc._send_message_with_logo.await_args.kwargs
+    assert 'Ошибка списания' in sent['text']
+    assert len(sent['reply_markup'].inline_keyboard) == 1
+
+
+def test_autopay_email_links_to_exact_amount():
+    from app.cabinet.services.email_templates import EmailNotificationTemplates
+
+    templates = EmailNotificationTemplates()
+    templates.cabinet_url = 'https://example.org/'
+    email = templates._autopay_failed_template('ru', {'missing_kopeks': 26366})['body_html']
+    assert 'https://example.org/balance/top-up?amount=263.66' in email
+    assert 'Пополнить на 263.66 ₽' in email

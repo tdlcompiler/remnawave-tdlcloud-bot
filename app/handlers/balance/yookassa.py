@@ -325,7 +325,7 @@ async def process_yookassa_payment_amount(
 
         invoice_message = await message.answer(
             texts.t('PAYMENT_UI_YOOKASSA_CARD_INSTRUCTIONS').format(
-                value1=settings.format_price(amount_kopeks),
+                value1=settings.format_price(amount_kopeks, round_kopeks=False),
                 value2=payment_result['yookassa_payment_id'][:8],
                 value3=settings.get_support_contact_display_html(),
             ),
@@ -561,7 +561,7 @@ async def process_yookassa_sbp_payment_amount(
 
         # Подготавливаем текст сообщения
         message_text = texts.t('PAYMENT_UI_SBP_PAYMENT_HEADER').format(
-            value1=settings.format_price(amount_kopeks), value2=payment_result['yookassa_payment_id'][:8]
+            value1=settings.format_price(amount_kopeks, round_kopeks=False), value2=payment_result['yookassa_payment_id'][:8]
         )
 
         # Добавляем инструкции в зависимости от доступных способов оплаты

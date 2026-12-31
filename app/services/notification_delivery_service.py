@@ -604,9 +604,11 @@ class NotificationDeliveryService:
         bot: Bot | None = None,
         telegram_message: str | None = None,
         telegram_markup: Any | None = None,
+        missing_kopeks: int = 0,
     ) -> bool:
         """Notify user about failed autopay."""
         context = {
+            'missing_kopeks': missing_kopeks,
             'reason': reason,
         }
 

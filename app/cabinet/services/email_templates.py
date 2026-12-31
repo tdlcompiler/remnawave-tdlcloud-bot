@@ -1172,6 +1172,16 @@ class EmailNotificationTemplates:
         """Template for failed autopay notification."""
         reason = html.escape(context.get('reason', ''))
 
+        button = self._get_cabinet_button(language)
+        missing = context.get('missing_kopeks')
+        if self.cabinet_url and isinstance(missing, int) and missing > 0:
+            from app.localization.texts import get_texts
+
+            amount = settings.format_price(missing, round_kopeks=False)
+            label = get_texts(language).t('AUTOPAY_TOPUP').format(missing=amount)
+            url = f'{self.cabinet_url.rstrip("/")}/balance/top-up?amount={missing // 100}.{missing % 100:02d}'
+            button = self._link_button(url, language, {'en': html.escape(label)})
+
         subjects = {
             'ru': 'Ошибка автопродления',
             'en': 'Auto-renewal Failed',
@@ -1187,8 +1197,8 @@ class EmailNotificationTemplates:
                     <p>Не удалось автоматически продлить подписку.</p>
                     {f'<p>Причина: {reason}</p>' if reason else ''}
                 </div>
-                <p>Пожалуйста, пополните баланс и продлите подписку вручную.</p>
-                {self._get_cabinet_button(language)}
+                <p>Проверьте баланс и статус подписки в личном кабинете.</p>
+                {button}
             """,
             'en': f"""
                 <h2>Auto-renewal Failed</h2>
@@ -1197,11 +1207,11 @@ class EmailNotificationTemplates:
                     {f'<p>Reason: {reason}</p>' if reason else ''}
                 </div>
                 <p>Please top up your balance and renew manually.</p>
-                {self._get_cabinet_button(language)}
+                {button}
             """,
-            'ua': f"""\n                <h2>Помилка автопродовження</h2>\n                <div class="highlight danger">\n                    <p>Не вдалося автоматично продовжити підписку.</p>\n                    {(f'<p>Причина: {reason}</p>' if reason else '')}\n                </div>\n                <p>Будь ласка, поповніть баланс і продовжте підписку вручну.</p>\n                {self._get_cabinet_button(language)}\n            """,
-            'zh': f"""\n                <h2>自动续订失败</h2>\n                <div class="highlight danger">\n                    <p>无法自动续订您的订阅。</p>\n                    {(f'<p>原因： {reason}</p>' if reason else '')}\n                </div>\n                <p>请充值余额并手动续订。</p>\n                {self._get_cabinet_button(language)}\n            """,
-            'fa': f"""\n                <h2>تمدید خودکار ناموفق بود</h2>\n                <div class="highlight danger">\n                    <p>تمدید خودکار اشتراک انجام نشد.</p>\n                    {(f'<p>دلیل: {reason}</p>' if reason else '')}\n                </div>\n                <p>لطفاً موجودی را افزایش دهید و اشتراک را دستی تمدید کنید.</p>\n                {self._get_cabinet_button(language)}\n            """,
+            'ua': f"""\n                <h2>Помилка автопродовження</h2>\n                <div class="highlight danger">\n                    <p>Не вдалося автоматично продовжити підписку.</p>\n                    {(f'<p>Причина: {reason}</p>' if reason else '')}\n                </div>\n                <p>Будь ласка, поповніть баланс і продовжте підписку вручну.</p>\n                {button}\n            """,
+            'zh': f"""\n                <h2>自动续订失败</h2>\n                <div class="highlight danger">\n                    <p>无法自动续订您的订阅。</p>\n                    {(f'<p>原因： {reason}</p>' if reason else '')}\n                </div>\n                <p>请充值余额并手动续订。</p>\n                {button}\n            """,
+            'fa': f"""\n                <h2>تمدید خودکار ناموفق بود</h2>\n                <div class="highlight danger">\n                    <p>تمدید خودکار اشتراک انجام نشد.</p>\n                    {(f'<p>دلیل: {reason}</p>' if reason else '')}\n                </div>\n                <p>لطفاً موجودی را افزایش دهید و اشتراک را دستی تمدید کنید.</p>\n                {button}\n            """,
         }
 
         return {

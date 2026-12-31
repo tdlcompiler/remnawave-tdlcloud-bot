@@ -496,3 +496,35 @@ async def test_referral_ledger_sees_balance_part_of_mixed_renewal(monkeypatch, r
     # Реферальный доход ушёл на продление; пополнение своими деньгами выводом не становится.
     assert ledger.matured == 0
     assert ledger.spent_from_referral == FROM_BALANCE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('balance', [-6366, -3000, 0, 1000])
+async def test_renewal_invoice_includes_debt_once(monkeypatch, balance):
+    async with memory_session(monkeypatch, TABLES) as db:
+        await _seed(db, balance=balance)
+        missing = renewal.calculate_missing_amount(-6366, PRICE)
+        assert missing == PRICE + 6366
+        descriptor = renewal.build_payment_descriptor(
+            USER_ID, SUB_ID, 30, PRICE, missing, pricing_snapshot=dataclasses.asdict(_pricing())
+        )
+        payment = CryptoBotPayment(
+            user_id=USER_ID,
+            invoice_id='INV-DEBT',
+            amount='1.90',
+            asset='USDT',
+            status='paid',
+            payload=renewal.encode_payment_payload(descriptor),
+        )
+        db.add(payment)
+        await db.commit()
+        old_end = await _end_date(db)
+        assert await CryptoBotPaymentMixin()._process_subscription_renewal_payment(
+            db, payment, descriptor, cryptobot_crud
+        )
+        assert await _balance(db) == balance + 6366
+        assert await _end_date(db) == old_end + timedelta(days=30)
+        assert await _rows(db) == [
+            (TransactionType.DEPOSIT.value, 6366, CRYPTOBOT, 'Пополнение баланса при продлении подписки'),
+            (SP, -PRICE, CRYPTOBOT, DESCRIPTION),
+        ]

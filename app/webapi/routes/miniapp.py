@@ -4847,7 +4847,7 @@ def _build_renewal_pending_message(
     method: str,
 ) -> str:
     language_code = _normalize_language_code(user)
-    amount_label = settings.format_price(max(0, missing_amount))
+    amount_label = settings.format_price(max(0, missing_amount), round_kopeks=False)
     method_title = _format_payment_method_title(method)
 
     if language_code in {'ru', 'fa'}:
@@ -5442,7 +5442,7 @@ async def get_subscription_renewal_options_endpoint(
             periods=[],
             currency=(getattr(user, 'balance_currency', None) or 'RUB').upper(),
             balance_kopeks=getattr(user, 'balance_kopeks', 0),
-            balance_label=settings.format_price(getattr(user, 'balance_kopeks', 0)),
+            balance_label=settings.format_price(getattr(user, 'balance_kopeks', 0), round_kopeks=False),
             status_message='Classic subscriptions cannot be renewed. Please purchase a tariff.',
             sales_mode=settings.get_sales_mode(),
         )
@@ -5473,8 +5473,8 @@ async def get_subscription_renewal_options_endpoint(
     if default_period_id and default_period_id in pricing_map:
         selected_pricing = pricing_map[default_period_id]
         final_total = selected_pricing.get('final_total')
-        if isinstance(final_total, int) and balance_kopeks < final_total:
-            missing_amount = final_total - balance_kopeks
+        if isinstance(final_total, int):
+            missing_amount = calculate_missing_amount(balance_kopeks, final_total) or None
 
     renewal_autopay_payload = _build_autopay_payload(subscription)
     renewal_autopay_days_before = (
@@ -5494,7 +5494,7 @@ async def get_subscription_renewal_options_endpoint(
         subscription_id=subscription.id,
         currency=currency,
         balance_kopeks=balance_kopeks,
-        balance_label=settings.format_price(balance_kopeks),
+        balance_label=settings.format_price(balance_kopeks, round_kopeks=False),
         promo_group=promo_group_model,
         promo_offer=promo_offer_payload,
         periods=periods,
@@ -5649,20 +5649,19 @@ async def submit_subscription_renewal_endpoint(
         return MiniAppSubscriptionRenewalResponse(
             message=message,
             balance_kopeks=user.balance_kopeks,
-            balance_label=settings.format_price(user.balance_kopeks),
+            balance_label=settings.format_price(user.balance_kopeks, round_kopeks=False),
             subscription_id=updated_subscription.id,
             renewed_until=updated_subscription.end_date,
         )
 
     if not method:
-        if final_total > 0 and balance_kopeks < final_total:
-            missing = final_total - balance_kopeks
+        if missing_amount > 0:
             raise HTTPException(
                 status.HTTP_402_PAYMENT_REQUIRED,
                 detail={
                     'code': 'insufficient_funds',
                     'message': 'Not enough funds to renew the subscription',
-                    'missing_amount_kopeks': missing,
+                    'missing_amount_kopeks': missing_amount,
                 },
             )
 
@@ -5763,7 +5762,7 @@ async def submit_subscription_renewal_endpoint(
             success=False,
             message=message,
             balance_kopeks=user.balance_kopeks,
-            balance_label=settings.format_price(user.balance_kopeks),
+            balance_label=settings.format_price(user.balance_kopeks, round_kopeks=False),
             subscription_id=subscription.id,
             requires_payment=True,
             payment_method=method,

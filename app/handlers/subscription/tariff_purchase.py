@@ -3125,6 +3125,7 @@ async def select_tariff_extend_period(
                 balance=format_price_kopeks(user_balance),
                 missing=format_price_kopeks(missing),
             )
+            + texts.balance_debt_notice(user_balance)
             + texts.t('TARIFF_RENEW_CART_SAVED_HINT'),
             reply_markup=get_tariff_extend_insufficient_balance_keyboard(
                 tariff_id,

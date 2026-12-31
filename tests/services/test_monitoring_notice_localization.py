@@ -10,6 +10,7 @@ from app.services import monitoring_service
 @pytest.mark.parametrize('language', ['ru', 'en', 'ua', 'zh', 'fa'])
 @pytest.mark.parametrize('kind', ['expired', 'trial', 'success', 'failed'])
 async def test_monitoring_recipient_text_escapes_tariff_and_keeps_actions(monkeypatch, language, kind):
+    monkeypatch.setattr(type(monitoring_service.settings), 'is_cabinet_mode', lambda self: False)
     monkeypatch.setattr(type(monitoring_service.settings), 'is_multi_tariff_enabled', lambda self: True)
     service = monitoring_service.MonitoringService.__new__(monitoring_service.MonitoringService)
     service._send_message_with_logo = AsyncMock()

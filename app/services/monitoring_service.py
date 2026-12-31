@@ -197,6 +197,21 @@ DEVICE_OVERFLOW_FIRST_CHECK_DELAY_SECONDS = 10 * 60
 DEVICE_OVERFLOW_CHECK_INTERVAL_SECONDS = 24 * 60 * 60
 
 
+def _autopay_shortage(texts, balance: int, required: int) -> tuple[int, str]:
+    from app.services.subscription_renewal_service import calculate_missing_amount
+
+    missing = calculate_missing_amount(balance, required)
+    if not missing:
+        return 0, ''
+    amount = texts.format_price(missing, round_kopeks=False)
+    details = texts.t('AUTOPAY_SHORTAGE').format(
+        required=texts.format_price(required, round_kopeks=False),
+        balance=texts.format_price(balance, round_kopeks=False),
+        missing=amount,
+    )
+    return missing, details + texts.balance_debt_notice(balance)
+
+
 class MonitoringService:
     def __init__(self, bot=None):
         self.is_running = False
@@ -594,17 +609,21 @@ class MonitoringService:
         is_final = reason == 'final'
         if user.telegram_id and self.bot:
             await self._send_autopay_failed_notification(
-                user, user.balance_kopeks, charge_amount, subscription=subscription, is_final=is_final
+                user, user.balance_kopeks, charge_amount, subscription=subscription, is_final=is_final, cause=cause
             )
         elif not user.telegram_id:
             texts = get_texts(getattr(user, 'language', None) or settings.DEFAULT_LANGUAGE)
-            if is_final:
-                reason_text = texts.t('MONITOR_AUTOPAY_FINAL_REASON')
-            elif cause == 'charge_error':
+            missing = 0
+            if cause == 'charge_error':
                 reason_text = texts.t('MONITOR_AUTOPAY_CHARGE_REASON')
             else:
-                reason_text = texts.t('MONITOR_AUTOPAY_BALANCE_REASON')
-            await notification_delivery_service.notify_autopay_failed(user=user, reason=reason_text)
+                reason_text = texts.t('MONITOR_AUTOPAY_FINAL_REASON' if is_final else 'MONITOR_AUTOPAY_BALANCE_REASON')
+                missing, details = _autopay_shortage(texts, user.balance_kopeks, charge_amount)
+                if details:
+                    reason_text += '. ' + details
+            await notification_delivery_service.notify_autopay_failed(
+                user=user, reason=reason_text, missing_kopeks=missing
+            )
 
         apply_autopay_fail_notification(state, reason, now_ts)
         ttl_seconds = int(max(0.0, hours_left) * 3600) + 72 * 3600
@@ -2425,14 +2444,15 @@ class MonitoringService:
         *,
         subscription: Subscription | None = None,
         is_final: bool = False,
+        cause: str = 'insufficient_balance',
     ):
         try:
             texts = get_texts(user.language)
-            if is_final:
-                template = texts.t('AUTOPAY_FAILED_FINAL')
-            else:
-                template = texts.AUTOPAY_FAILED
-            message = template.format(balance=settings.format_price(balance), required=settings.format_price(required))
+            message = texts.t('AUTOPAY_FAILED_FINAL' if is_final else 'AUTOPAY_FAILED')
+            missing, details = (
+                _autopay_shortage(texts, balance, required) if cause == 'insufficient_balance' else (0, '')
+            )
+            message += '\n\n' + (details or texts.t('MONITOR_AUTOPAY_CHARGE_REASON'))
             if (
                 settings.is_multi_tariff_enabled()
                 and subscription
@@ -2443,11 +2463,28 @@ class MonitoringService:
                     tariff_label=f' «{html.escape(subscription.tariff.name)}»'
                 )
 
-            from aiogram.types import InlineKeyboardMarkup
+            from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+            rows = []
+            if missing and subscription and getattr(subscription, 'end_date', None):
+                cycle = int(subscription.end_date.timestamp())
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            text=texts.t('AUTOPAY_TOPUP').format(
+                                missing=texts.format_price(missing, round_kopeks=False)
+                            ),
+                            callback_data=f'autopay_topup:{subscription.id}:{cycle}',
+                        )
+                    ]
+                )
+            elif missing:
+                rows.append(
+                    [build_miniapp_or_callback_button(text=texts.t('BALANCE_TOPUP'), callback_data='balance_topup')]
+                )
             keyboard = InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [build_miniapp_or_callback_button(text=texts.t('BALANCE_TOPUP'), callback_data='balance_topup')],
+                inline_keyboard=rows
+                + [
                     [
                         build_miniapp_or_callback_button(
                             text=texts.t('MY_SUBSCRIPTION_BUTTON'), callback_data='menu_subscription'

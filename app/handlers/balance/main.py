@@ -279,7 +279,8 @@ async def show_balance_menu(callback: types.CallbackQuery, db_user: User, db: As
 
     texts = get_texts(db_user.language)
 
-    balance_text = texts.BALANCE_INFO.format(balance=texts.format_price(db_user.balance_kopeks))
+    balance_text = texts.BALANCE_INFO.format(balance=texts.format_price(db_user.balance_kopeks, round_kopeks=False))
+    balance_text += texts.balance_debt_notice(db_user.balance_kopeks)
 
     reply_markup = get_balance_keyboard(db_user.language)
 
@@ -383,6 +384,30 @@ def _cart_shortage(cart_data: dict, balance_kopeks: int) -> int:
     return max(0, int(cart_data.get('missing_amount') or 0))
 
 
+async def _autopay_shortfall(db: AsyncSession, user: User, data: str) -> int:
+    from app.database.crud.subscription import get_subscription_by_id_for_user
+    from app.services.autopay_period import resolve_subscription_autopay_period
+    from app.services.pricing_engine import pricing_engine
+    from app.services.subscription_renewal_service import calculate_missing_amount
+
+    try:
+        _, subscription_id, cycle = data.split(':')
+        subscription_id, cycle = int(subscription_id), int(cycle)
+    except ValueError:
+        return 0
+    subscription = await get_subscription_by_id_for_user(db, subscription_id, user.id)
+    if (
+        not subscription
+        or not subscription.autopay_enabled
+        or not subscription.end_date
+        or int(subscription.end_date.timestamp()) != cycle
+    ):
+        return 0
+    period = resolve_subscription_autopay_period(subscription)
+    price = await pricing_engine.calculate_renewal_price(db, subscription, period, user=user)
+    return calculate_missing_amount(user.balance_kopeks, price.final_total)
+
+
 @error_handler
 async def show_payment_methods(callback: types.CallbackQuery, db_user: User, db: AsyncSession, state: FSMContext):
     from app.config import settings
@@ -401,9 +426,10 @@ async def show_payment_methods(callback: types.CallbackQuery, db_user: User, db:
             )
         keyboard.append([types.InlineKeyboardButton(text=texts.BACK, callback_data='menu_balance')])
 
-        await callback.message.edit_text(
+        await edit_or_answer_photo(
+            callback,
             texts.t('USER_RESTRICTION_TOPUP_BLOCKED').format(reason=reason),
-            reply_markup=types.InlineKeyboardMarkup(inline_keyboard=keyboard),
+            keyboard=types.InlineKeyboardMarkup(inline_keyboard=keyboard),
         )
         await callback.answer()
         return
@@ -418,14 +444,22 @@ async def show_payment_methods(callback: types.CallbackQuery, db_user: User, db:
 
     # Проверяем сохранённую корзину для автоподстановки суммы пополнения
     amount_kopeks = 0
-    try:
-        from app.services.user_cart_service import user_cart_service
+    if (getattr(callback, 'data', '') or '').startswith('autopay_topup:'):
+        amount_kopeks = await _autopay_shortfall(db, db_user, callback.data)
+        if not amount_kopeks:
+            await callback.answer(texts.t('AUTOPAY_STALE'), show_alert=True)
+            return
+        amount = texts.format_price(amount_kopeks, round_kopeks=False)
+        payment_text = texts.t('AUTOPAY_TOPUP').format(missing=amount) + '\n\n' + payment_text
+    else:
+        try:
+            from app.services.user_cart_service import user_cart_service
 
-        cart_data = await user_cart_service.get_user_cart(db_user.id)
-        if cart_data and cart_data.get('saved_cart'):
-            amount_kopeks = _cart_shortage(cart_data, db_user.balance_kopeks or 0)
-    except Exception:
-        pass
+            cart_data = await user_cart_service.get_user_cart(db_user.id)
+            if cart_data and cart_data.get('saved_cart'):
+                amount_kopeks = _cart_shortage(cart_data, db_user.balance_kopeks or 0)
+        except Exception:
+            pass
 
     full_text = payment_text
 
@@ -789,8 +823,12 @@ async def handle_topup_amount_callback(
 def register_balance_handlers(dp: Dispatcher):
     from .yookassa import change_receipt_email, confirm_receipt_email, save_receipt_email
 
-    dp.callback_query.register(change_receipt_email, BalanceStates.waiting_for_yookassa_receipt_confirmation, F.data == 'yk_receipt_change')
-    dp.callback_query.register(confirm_receipt_email, BalanceStates.waiting_for_yookassa_receipt_confirmation, F.data == 'yk_receipt_continue')
+    dp.callback_query.register(
+        change_receipt_email, BalanceStates.waiting_for_yookassa_receipt_confirmation, F.data == 'yk_receipt_change'
+    )
+    dp.callback_query.register(
+        confirm_receipt_email, BalanceStates.waiting_for_yookassa_receipt_confirmation, F.data == 'yk_receipt_continue'
+    )
     dp.message.register(save_receipt_email, BalanceStates.waiting_for_yookassa_receipt_email)
     dp.callback_query.register(show_balance_menu, F.data == 'menu_balance')
 
@@ -799,6 +837,7 @@ def register_balance_handlers(dp: Dispatcher):
     dp.callback_query.register(handle_balance_history_pagination, F.data.startswith('balance_history_page_'))
 
     dp.callback_query.register(show_payment_methods, F.data == 'balance_topup')
+    dp.callback_query.register(show_payment_methods, F.data.startswith('autopay_topup:'))
 
     from .stars import start_stars_payment
 

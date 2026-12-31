@@ -190,7 +190,8 @@ async def test_submit_subscription_renewal_uses_balance_when_sufficient(monkeypa
 
 
 @pytest.mark.anyio('asyncio')
-async def test_submit_subscription_renewal_returns_cryptobot_invoice(monkeypatch):
+@pytest.mark.parametrize(('balance', 'missing', 'usd'), [(5000, 15000, 1.5), (-6366, 26366, 2.64)])
+async def test_submit_subscription_renewal_returns_cryptobot_invoice(monkeypatch, balance, missing, usd):
     monkeypatch.setattr(settings, 'ADMIN_NOTIFICATIONS_ENABLED', False, raising=False)
     monkeypatch.setattr(settings, 'BOT_TOKEN', 'token', raising=False)
     monkeypatch.setattr(settings, 'RESET_TRAFFIC_ON_PAYMENT', False, raising=False)
@@ -201,7 +202,7 @@ async def test_submit_subscription_renewal_returns_cryptobot_invoice(monkeypatch
     monkeypatch.setattr(settings, 'SALES_MODE', 'classic', raising=False)
     monkeypatch.setattr(type(settings), 'get_available_renewal_periods', lambda self: [30], raising=False)
 
-    user = types.SimpleNamespace(id=15, telegram_id=15, balance_kopeks=5000, language='ru', tariff_id=None)
+    user = types.SimpleNamespace(id=15, telegram_id=15, balance_kopeks=balance, language='ru', tariff_id=None)
     subscription = types.SimpleNamespace(
         id=88,
         connected_squads=[],
@@ -276,12 +277,12 @@ async def test_submit_subscription_renewal_returns_cryptobot_invoice(monkeypatch
     assert response.success is False
     assert response.requires_payment is True
     assert response.payment_method == 'cryptobot'
-    assert response.payment_amount_kopeks == 15000
+    assert response.payment_amount_kopeks == missing
     assert response.payment_url == 'https://mini.app/pay'
     assert response.invoice_id == 'inv_123'
     assert response.payment_id == 321
     assert response.payment_payload and response.payment_payload.startswith('subscription_renewal')
-    assert created_calls.get('amount_usd') == pytest.approx(1.5)
+    assert created_calls.get('amount_usd') == pytest.approx(usd)
     assert created_calls.get('description') == 'Продление подписки на 30 дней'
 
 
@@ -424,7 +425,18 @@ async def test_cryptobot_renewal_uses_pricing_snapshot(monkeypatch):
 
     captured: dict[str, Any] = {}
 
-    async def fake_finalize(db, u, sub, pricing, *, charge_balance_amount=None, description=None, payment_method=None):
+    async def fake_finalize(
+        db,
+        u,
+        sub,
+        pricing,
+        *,
+        charge_balance_amount=None,
+        provider_credit_kopeks=0,
+        description=None,
+        payment_method=None,
+    ):
+        assert provider_credit_kopeks == 0
         captured['pricing'] = pricing
         captured['charge'] = charge_balance_amount
         captured['description'] = description
@@ -517,7 +529,18 @@ async def test_cryptobot_renewal_accepts_changed_pricing_without_snapshot(monkey
 
     captured: dict[str, Any] = {}
 
-    async def fake_finalize(db, u, sub, pricing, *, charge_balance_amount=None, description=None, payment_method=None):
+    async def fake_finalize(
+        db,
+        u,
+        sub,
+        pricing,
+        *,
+        charge_balance_amount=None,
+        provider_credit_kopeks=0,
+        description=None,
+        payment_method=None,
+    ):
+        assert provider_credit_kopeks == 0
         captured['pricing'] = pricing
         captured['charge'] = charge_balance_amount
         return SubscriptionRenewalResult(
@@ -622,7 +645,18 @@ async def test_cryptobot_webhook_uses_inline_payload_when_db_missing(monkeypatch
 
     captured: dict[str, Any] = {}
 
-    async def fake_finalize(db, u, sub, pricing, *, charge_balance_amount=None, description=None, payment_method=None):
+    async def fake_finalize(
+        db,
+        u,
+        sub,
+        pricing,
+        *,
+        charge_balance_amount=None,
+        provider_credit_kopeks=0,
+        description=None,
+        payment_method=None,
+    ):
+        assert provider_credit_kopeks == 0
         captured['pricing'] = pricing
         captured['charge'] = charge_balance_amount
         captured['description'] = description

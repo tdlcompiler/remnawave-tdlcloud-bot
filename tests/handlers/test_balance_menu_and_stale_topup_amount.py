@@ -102,3 +102,38 @@ def test_manual_limit_is_the_one_shown_by_the_provider(monkeypatch, method, expe
     monkeypatch.setattr(settings, 'YOOKASSA_MAX_AMOUNT_KOPEKS', 7_000_000)
 
     assert balance_main._manual_topup_limit(method) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('balance', 'cycle', 'expected'), [(-6366, 123, 26366), (5000, 123, 15000), (20000, 123, 0), (-6366, 124, 0)]
+)
+async def test_autopay_notification_refreshes_shortfall(monkeypatch, balance, cycle, expected):
+    from datetime import UTC, datetime
+
+    from app.database.crud import subscription as crud
+    from app.services import autopay_period
+    from app.services.pricing_engine import pricing_engine
+
+    sub = SimpleNamespace(autopay_enabled=True, end_date=datetime.fromtimestamp(cycle, UTC))
+    lookup = AsyncMock(return_value=sub)
+    monkeypatch.setattr(crud, 'get_subscription_by_id_for_user', lookup)
+    monkeypatch.setattr(autopay_period, 'resolve_subscription_autopay_period', lambda sub: 30)
+    monkeypatch.setattr(
+        pricing_engine, 'calculate_renewal_price', AsyncMock(return_value=SimpleNamespace(final_total=20000))
+    )
+    monkeypatch.setattr(type(settings), 'is_yookassa_enabled', lambda self: True)
+    monkeypatch.setattr(settings, 'YOOKASSA_MIN_AMOUNT_KOPEKS', 100)
+    callback = _callback()
+    callback.data = 'autopay_topup:42:123'
+    db = AsyncMock()
+    state = AsyncMock()
+    state.get_data.return_value = {}
+    await balance_main.show_payment_methods(callback, _user(balance), db, state)
+    lookup.assert_awaited_once_with(db, 42, 7)
+    if expected:
+        keyboard = callback.message.edit_text.await_args.kwargs['reply_markup']
+        assert f'topup_amount|yookassa|{expected}' in [b.callback_data for row in keyboard.inline_keyboard for b in row]
+    else:
+        callback.message.edit_text.assert_not_awaited()
+        assert callback.answer.await_args.kwargs['show_alert']

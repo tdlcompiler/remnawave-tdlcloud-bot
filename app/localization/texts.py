@@ -221,6 +221,11 @@ class Texts:
     def format_price(kopeks: int, round_kopeks: bool | None = None) -> str:
         return settings.format_price(kopeks, round_kopeks=round_kopeks)
 
+    def balance_debt_notice(self, balance: int) -> str:
+        if balance >= 0:
+            return ''
+        return '\n\n' + self.t('BALANCE_DEBT').format(debt=self.format_price(-balance, round_kopeks=False))
+
     def format_traffic(self, gb: float, is_limit: bool = True) -> str:
         """Format traffic value.
 

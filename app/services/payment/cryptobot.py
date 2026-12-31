@@ -529,7 +529,17 @@ class CryptoBotPaymentMixin:
         )
 
         current_balance = getattr(user, 'balance_kopeks', 0)
-        if current_balance < required_balance:
+        provider_credit = max(0, descriptor.missing_amount_kopeks - descriptor.total_amount_kopeks)
+        if provider_credit:
+            # Only a locally stored renewal invoice may credit the wallet.
+            stored = decode_payment_payload(payment.payload or '', expected_user_id=user.id)
+            if (
+                not stored
+                or stored.missing_amount_kopeks != descriptor.missing_amount_kopeks
+                or stored.total_amount_kopeks != descriptor.total_amount_kopeks
+            ):
+                return False
+        if current_balance + provider_credit < required_balance:
             logger.warning(
                 'Недостаточно средств на балансе для завершения продления',
                 user_id=user.id,
@@ -547,6 +557,7 @@ class CryptoBotPaymentMixin:
                 subscription,
                 pricing_model,
                 charge_balance_amount=required_balance,
+                provider_credit_kopeks=provider_credit,
                 description=description,
                 payment_method=PaymentMethod.CRYPTOBOT,
             )
